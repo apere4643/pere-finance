@@ -581,6 +581,11 @@ function render(keepScroll) {
   if (keepScroll !== false) window.scrollTo(0, sy);
 }
 function route() {
+  if ((location.hash || '').startsWith('#setup=')) {
+    handleSetupIfPresent();
+    ui.route = 'home'; render(false); window.scrollTo(0, 0);
+    return;
+  }
   const h = (location.hash || '#/home').replace(/^#\/?/, '');
   ui.route = ROUTES.includes(h) ? h : 'home'; render(false); window.scrollTo(0, 0);
 }
@@ -1054,39 +1059,77 @@ function settingsHTML() {
     (on ? '<div class="kv"><span>Status</span><b class="st ' + (i ? i.c : '') + '" id="syncState">' + esc(i ? i.t : '') + '</b></div><div class="kv"><span>Last synced</span><b id="syncLast">' + esc(ago(s.lastOk)) + '</b></div><div class="kv"><span>Changes waiting</span><b id="syncPending">' + pendingCount() + '</b></div>' +
       (s.lastErr ? '<div class="err" id="syncErr" style="margin-top:8px">Last problem: ' + esc(s.lastErr) + '</div>' : '') +
       '<button class="btn primary block" data-act="ssync" style="margin-top:10px">Sync now</button>'
-      : '<p class="small muted" style="margin-top:0">Not connected. Your data stays on this phone only. To share it between your phone and your wife\'s phone, follow the Google sync setup guide once, then enter the same Web app URL and sync key on both phones.</p>') +
+      : '<p class="small muted" style="margin-top:0">Not connected. Your data stays on this phone only. The easiest way to start syncing is to open the setup link or scan the QR code \u2014 it connects this phone automatically. You can also paste the Web app URL and sync key below.</p>') +
     '<div class="field"><label for="sUrl">Web app URL</label><input id="sUrl" type="url" inputmode="url" autocomplete="off" placeholder="https://script.google.com/macros/s/.../exec" value="' + esc(s.url) + '"></div>' +
     '<div class="field"><label for="sKey">Sync key</label><input id="sKey" type="password" autocomplete="off" placeholder="Paste the key from setup" value="' + esc(s.key) + '"></div>' +
     '<div id="sMsg"></div><button class="btn ' + (on ? '' : 'primary ') + 'block" data-act="sconnect">' + (on ? 'Save and reconnect' : 'Connect and sync') + '</button>' +
     (on ? '<button class="btn danger block" data-act="sdisc">Stop syncing on this phone</button>' : '') + '</div>' +
     '<div class="card"><h2>Receipts</h2><div class="kv"><span>Transactions with a receipt photo</span><b>' + nRc + '</b></div><div class="small muted">Photos are kept on this phone and, when sync is on, uploaded to the "Pere Finance Receipts" folder in Google Drive.</div></div>';
 }
-async function connectSync() {
-  const url = ($('#sUrl').value || '').trim(), key = ($('#sKey').value || '').trim(), msg = h => { $('#sMsg').innerHTML = h; };
+function b64urlDecode(s) {
+  s = String(s || '').replace(/-/g, '+').replace(/_/g, '/');
+  if (s.length % 4) s += '===='.slice(s.length % 4);
+  return atob(s);
+}
+function stripHashToHome() {
+  try { history.replaceState(null, '', location.pathname + location.search + '#/home'); }
+  catch (e) { location.hash = '#/home'; }
+}
+/* Setup link: #setup=<base64url of {"url","key"}>. The fragment stays on the phone and is removed at once. */
+function parseSetupHash(hash) {
+  const h = String(hash || '');
+  if (!h.startsWith('#setup=')) return { kind: 'none' };
+  let obj;
+  try { obj = JSON.parse(b64urlDecode(decodeURIComponent(h.slice(7).replace(/\s/g, '')))); }
+  catch (e) { return { kind: 'bad' }; }
+  const url = (obj && obj.url || '').trim(), key = (obj && obj.key || '').trim();
+  if (!/^https?:\/\/\S+$/.test(url) || key.length < 16) return { kind: 'bad' };
+  return { kind: 'ok', url, key };
+}
+function handleSetupIfPresent() {
+  const parsed = parseSetupHash(location.hash);
+  if (parsed.kind === 'none') return false;
+  stripHashToHome();
+  if (parsed.kind !== 'ok') { toast('That setup link is not valid'); return true; }
+  connectWith(parsed.url, parsed.key, 'Connected - syncing automatically');
+  return true;
+}
+async function connectWith(url, key, toastMsg) {
+  url = (url || '').trim(); key = (key || '').trim();
+  const msg = h => { const el = $('#sMsg'); if (el) el.innerHTML = h; };
   if (!/^https?:\/\/\S+$/.test(url)) return msg('<div class="err">Paste the Web app URL (it starts with https://script.google.com/).</div>');
   if (key.length < 16) return msg('<div class="err">Paste the sync key from setup.</div>');
   msg('<div class="preview">Connecting...</div>');
-  const prev = { url: db.sync.url, key: db.sync.key };
-  db.sync.url = url; db.sync.key = key;
+  db.sync.url = url; db.sync.key = key; persist();
   try {
-    await api({ action: 'ping' }, 30000);
+    if (navigator.onLine) await api({ action: 'ping' }, 30000);
     db.sync.connected = true; db.sync.since = 0; db.sync.lastErr = ''; markAllDirty(); persist();
-    toast('Connected - syncing now'); render(); syncNow();
+    toast(toastMsg || 'Connected - syncing automatically'); render(); syncNow();
   } catch (e) {
-    if (!db.sync.connected) { db.sync.url = url; db.sync.key = key; } else { db.sync.url = prev.url; db.sync.key = prev.key; }
-    persist(); msg('<div class="err" id="connErr">Could not connect: ' + esc(e.message || e) + '</div>');
+    persist();
+    toast('Could not connect: ' + (e.message || e));
+    msg('<div class="err" id="connErr">Could not connect: ' + esc(e.message || e) + '</div>');
   }
+}
+async function connectSync() {
+  const url = (($('#sUrl') && $('#sUrl').value) || '').trim(), key = (($('#sKey') && $('#sKey').value) || '').trim();
+  return connectWith(url, key, 'Connected - syncing automatically');
 }
 
 /* ---------- boot ---------- */
 window.__pf = { get db() { return db; }, ui, money, sectionTotals, accountStats, syncNow: () => syncNow(), parseReceipt, idbGet, get syncing() { return syncing; } };
+const fromSetup = handleSetupIfPresent();
 route();
 updatePill();
-if (syncOn()) setTimeout(syncNow, 300);
+if (syncOn() && !fromSetup) setTimeout(syncNow, 300);
 setInterval(() => { if (document.visibilityState === 'visible') { if (syncOn()) syncNow(); if (ui.route === 'settings' && !isTyping()) render(); } }, 45000);
 window.addEventListener('online', () => { updatePill(); syncNow(); });
 window.addEventListener('offline', () => { if (syncOn()) syncState = 'offline'; updatePill(); });
-document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') syncNow(); });
+function syncOnForeground() { if (syncOn()) syncNow(); }
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') syncOnForeground(); });
+window.addEventListener('focus', syncOnForeground, true);
+window.addEventListener('pageshow', syncOnForeground, true);
+document.addEventListener('focusin', syncOnForeground, true);
 if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')) {
   window.addEventListener('load', () => { navigator.serviceWorker.register('sw.js').catch(() => { /* offline support unavailable */ }); });
 }

@@ -28,10 +28,14 @@ Do steps 1 to 5 once, on a computer, signed in to your Google account.
 4. Click **Deploy**, then copy the **Web app URL**. It ends in `/exec`.
 
 ## 5. Connect both phones
-On each phone (do yours first):
+If you have a setup link or QR code, open it (or scan the QR) on each phone in Chrome or Samsung Internet. The app connects and starts syncing by itself. You do not need to type the URL or key.
+
+To connect by hand instead, on each phone (do yours first):
 1. Open **Pere Finance**, then tap **More**, then **Sync & settings**.
 2. Paste the **Web app URL** and the **Sync key**, then tap **Connect and sync**.
 3. The badge at the top right shows **Synced ✓** when it's done.
+
+Once a phone is connected, it keeps those settings and syncs automatically when the app opens, after each save, about every 45 seconds while it is open, and when you come back to the app. The home-screen icon opens the app with those saved settings — it does not need the setup link again.
 
 That's it. The app syncs when it opens, a moment after each save, and about every 45 seconds while it's open. Changes you make offline sync automatically when the phone is back online.
 

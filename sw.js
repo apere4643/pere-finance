@@ -1,4 +1,4 @@
-const CACHE = 'pere-finance-v2';
+const CACHE = 'pere-finance-v3';
 const ASSETS = ['./', './index.html', './app.js', './styles.css', './manifest.webmanifest', './icons/icon-192.png', './icons/icon-512.png', './icons/maskable-512.png', './icons/apple-touch-icon.png', './vendor/xlsx.mini.min.js'];
 // Receipt-reading files (vendor/tesseract/...) are large, so they are cached the first time a receipt is scanned.
 self.addEventListener('install', e => { e.waitUntil(caches.open(CACHE).then(c => c.addAll(ASSETS.map(u => new Request(u, { cache: 'reload' })))).then(() => self.skipWaiting())); });
