@@ -558,7 +558,7 @@ function gcHTML() {
 }
 function moreHTML() {
   const items = [['insurance', '🛡️', 'Insurance', db.insurance.length], ['subs', '🔁', 'Subscriptions', db.subs.length], ['assets', '🧰', 'Assets', db.assets.length], ['maint', '🔧', 'Maintenance', db.maint.length], ['gc', '🚜', 'Grasscut Log', db.gc.length], ['backup', '💾', 'Backup & Export', ''], ['settings', '🔄', 'Sync & settings', db.sync.connected ? 'On' : 'Off']];
-  return '<div class="card more">' + items.map(i => '<a href="#/' + i[0] + '"><span class="ic">' + i[1] + '</span><span>' + esc(i[2]) + '</span><span class="c">' + i[3] + ' &#8250;</span></a>').join('') + '</div><p class="small muted">Pere Finance &middot; amounts in NZ$ &middot; your data is stored on this phone only.</p>';
+  return '<div class="card more">' + items.map(i => '<a href="#/' + i[0] + '"><span class="ic">' + i[1] + '</span><span>' + esc(i[2]) + '</span><span class="c">' + i[3] + ' &#8250;</span></a>').join('') + '</div><p class="small muted">Pere Finance &middot; amounts in NZ$ &middot; ' + (syncOn() ? 'saved on this phone and synced privately with Google.' : 'your data is stored on this phone only.') + '</p>';
 }
 function backupHTML() {
   const total = ['tx', 'accounts', 'insurance', 'subs', 'assets', 'maint', 'gc'].reduce((a, k) => a + db[k].length, 0);
