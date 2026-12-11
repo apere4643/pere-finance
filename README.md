@@ -1,4 +1,4 @@
-# Pere Finance
+# BudTracker
 
 A simple income and expense tracker in NZ$ that runs as an installable phone app (PWA). It's built for Samsung Galaxy S24 Ultra and A57 phones in Chrome or Samsung Internet.
 

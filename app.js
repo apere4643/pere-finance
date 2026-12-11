@@ -1,4 +1,4 @@
-/* Pere Finance - simple income & expense tracker (NZ$). Vanilla JS, data in localStorage. */
+/* BudTracker (formerly Pere Finance) - simple income & expense tracker (NZ$). Vanilla JS, data in localStorage. */
 'use strict';
 (function () {
 const SECTIONS = ['Grasscut', 'Livestream', 'Scaffold', "Wife's Work", 'Filming', 'Personal/Household'];
@@ -82,7 +82,10 @@ function removeRec(coll, id) {
   markDirty(coll, id);
   if (r && r.receiptId) idbDel(r.receiptId).catch(() => {});
 }
-function markAllDirty() { COLLS.forEach(k => { db[k].forEach(r => { if (!r.updatedAt) r.updatedAt = nowISO(); markDirty(k, r.id); }); Object.keys(db.tomb[k] || {}).forEach(id => markDirty(k, id)); }); }
+/* Records from before sync existed have no updatedAt. Give them the oldest possible time, so when they are
+   re-sent (e.g. opening the setup link again) a newer copy already in Google is never overwritten by an old one. */
+const OLDEST = '1970-01-01T00:00:00.000Z';
+function markAllDirty() { COLLS.forEach(k => { db[k].forEach(r => { if (!r.updatedAt) r.updatedAt = OLDEST; markDirty(k, r.id); }); Object.keys(db.tomb[k] || {}).forEach(id => markDirty(k, id)); }); }
 try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); } catch (e) { /* ignore */ }
 
 /* ---------- ui state ---------- */
@@ -94,7 +97,7 @@ const ui = {
   maintAsset: ''
 };
 const ROUTES = ['home', 'tx', 'accounts', 'more', 'insurance', 'subs', 'assets', 'maint', 'gc', 'backup', 'settings'];
-const TITLES = { home: 'Pere Finance', tx: 'Transactions', accounts: 'Accounts', more: 'More', insurance: 'Insurance', subs: 'Subscriptions', assets: 'Assets', maint: 'Maintenance', gc: 'Grasscut Log', backup: 'Backup & Export', settings: 'Sync & settings' };
+const TITLES = { home: 'BudTracker', tx: 'Transactions', accounts: 'Accounts', more: 'More', insurance: 'Insurance', subs: 'Subscriptions', assets: 'Assets', maint: 'Maintenance', gc: 'Grasscut Log', backup: 'Backup & Export', settings: 'Sync & settings' };
 const SUBROUTES = ['insurance', 'subs', 'assets', 'maint', 'gc', 'backup', 'settings'];
 
 function inPeriod(d) {
@@ -558,7 +561,7 @@ function gcHTML() {
 }
 function moreHTML() {
   const items = [['insurance', '🛡️', 'Insurance', db.insurance.length], ['subs', '🔁', 'Subscriptions', db.subs.length], ['assets', '🧰', 'Assets', db.assets.length], ['maint', '🔧', 'Maintenance', db.maint.length], ['gc', '🚜', 'Grasscut Log', db.gc.length], ['backup', '💾', 'Backup & Export', ''], ['settings', '🔄', 'Sync & settings', db.sync.connected ? 'On' : 'Off']];
-  return '<div class="card more">' + items.map(i => '<a href="#/' + i[0] + '"><span class="ic">' + i[1] + '</span><span>' + esc(i[2]) + '</span><span class="c">' + i[3] + ' &#8250;</span></a>').join('') + '</div><p class="small muted">Pere Finance &middot; amounts in NZ$ &middot; ' + (syncOn() ? 'saved on this phone and synced privately with Google.' : 'your data is stored on this phone only.') + '</p>';
+  return '<div class="card more">' + items.map(i => '<a href="#/' + i[0] + '"><span class="ic">' + i[1] + '</span><span>' + esc(i[2]) + '</span><span class="c">' + i[3] + ' &#8250;</span></a>').join('') + '</div><p class="small muted">BudTracker &middot; amounts in NZ$ &middot; ' + (syncOn() ? 'saved on this phone and synced privately with Google.' : 'your data is stored on this phone only.') + '</p>';
 }
 function backupHTML() {
   const total = ['tx', 'accounts', 'insurance', 'subs', 'assets', 'maint', 'gc'].reduce((a, k) => a + db[k].length, 0);
@@ -653,11 +656,11 @@ function download(blob, name) {
 }
 function backupObj() { return { app: 'pere-finance', version: 2, exported: new Date().toISOString(), note: 'Receipt photos are not inside this file; each transaction keeps its receipt id and Google Drive link.', data: Object.assign({}, db, { sync: undefined, tomb: undefined }) }; }
 function markBackup() { db.lastBackup = new Date().toISOString(); persist(); if (ui.route === 'backup') render(); }
-function downloadJSON() { download(new Blob([JSON.stringify(backupObj(), null, 1)], { type: 'application/json' }), 'Pere_Finance_Backup_' + stamp() + '.json'); markBackup(); toast('Backup downloaded'); }
+function downloadJSON() { download(new Blob([JSON.stringify(backupObj(), null, 1)], { type: 'application/json' }), 'BudTracker_Backup_' + stamp() + '.json'); markBackup(); toast('Backup downloaded'); }
 async function shareJSON() {
   try {
-    const f = new File([JSON.stringify(backupObj(), null, 1)], 'Pere_Finance_Backup_' + stamp() + '.json', { type: 'application/json' });
-    if (navigator.canShare({ files: [f] })) { await navigator.share({ files: [f], title: 'Pere Finance backup' }); markBackup(); } else toast('Sharing files is not supported here - use Download');
+    const f = new File([JSON.stringify(backupObj(), null, 1)], 'BudTracker_Backup_' + stamp() + '.json', { type: 'application/json' });
+    if (navigator.canShare({ files: [f] })) { await navigator.share({ files: [f], title: 'BudTracker backup' }); markBackup(); } else toast('Sharing files is not supported here - use Download');
   } catch (err) { if (err && err.name !== 'AbortError') toast('Could not share - use Download instead'); }
 }
 function restoreFile(file, input) {
@@ -665,7 +668,7 @@ function restoreFile(file, input) {
   rd.onload = async () => {
     let obj; try { obj = JSON.parse(rd.result); } catch (e) { toast('That file is not a valid backup'); input.value = ''; return; }
     const data = obj && obj.app === 'pere-finance' && obj.data ? obj.data : null;
-    if (!data || !Array.isArray(data.tx)) { toast('That is not a Pere Finance backup'); input.value = ''; return; }
+    if (!data || !Array.isArray(data.tx)) { toast('That is not a BudTracker backup'); input.value = ''; return; }
     const nd = normalize(data);
     const n = ['tx', 'accounts', 'insurance', 'subs', 'assets', 'maint', 'gc'].reduce((a, k) => a + nd[k].length, 0);
     if (await confirmBox('Replace everything on this phone with this backup (' + n + ' records' + (obj.exported ? ', saved ' + obj.exported.slice(0, 10) : '') + ')?', 'Restore')) {
@@ -707,14 +710,14 @@ async function exportXlsx() {
   const TL = Math.max(504, txs.length + 4);
   const st = sectionTotals(inPeriod), acc = accountStats(), ins = insTotals(), sub = subTotals(), gcp = gcTotals(inPeriod);
   /* Dashboard snapshot */
-  const dash = [['PERE FINANCE TRACKER'], ['Snapshot exported ' + today() + ' from the Pere Finance app (values, NZ$)'], [], ['Period', periodLabel()], [], ['Section', 'Income', 'Expenses', 'Net']];
+  const dash = [['BUDTRACKER'], ['Snapshot exported ' + today() + ' from the BudTracker app (values, NZ$)'], [], ['Period', periodLabel()], [], ['Section', 'Income', 'Expenses', 'Net']];
   st.rows.concat([st.total]).forEach(r => dash.push([r.name, M(r.inc), M(r.exp), M(r.net)]));
   dash.push([], ['OTHER TOTALS']);
   [['Insurance spent this period', spentCat('Insurance')], ['Subscriptions spent this period', spentCat('Subscriptions')], ['Insurance - monthly equivalent', ins.monthly], ['Insurance - yearly equivalent', ins.yearly], ['Subscriptions - monthly equivalent (active)', sub.monthly], ['Subscriptions - yearly equivalent (active)', sub.yearly], ['Total of all account balances', acc.total], ['Total asset value (current estimate)', r2(sum(db.assets, a => a.value))]].forEach(r => dash.push([r[0], M(r2(r[1]))]));
   dash.push(['Grasscut kilometres this period', N(r2(gcp.km))], ['Grasscut fuel cost this period', M(gcp.fuel)]);
   const dws = X.utils.aoa_to_sheet(dash); dws['!cols'] = [{ wch: 42 }, { wch: 16 }, { wch: 16 }, { wch: 16 }]; X.utils.book_append_sheet(wb, dws, 'Dashboard');
   /* Transactions */
-  add('Transactions', 'Transactions', 'Exported from the Pere Finance app. Amounts are positive; Type says Income or Expense.', ['Date', 'Section', 'Type', 'Category', 'Description', 'Amount', 'Account', 'Notes', 'Receipt'],
+  add('Transactions', 'Transactions', 'Exported from the BudTracker app. Amounts are positive; Type says Income or Expense.', ['Date', 'Section', 'Type', 'Category', 'Description', 'Amount', 'Account', 'Notes', 'Receipt'],
     txs.map(t => [D(t.date), S(t.section), S(t.type), S(t.category), S(t.description), M(t.amount), S(t.account), S(t.notes), S(t.receiptUrl || (t.receiptId ? 'Photo on phone' : ''))]), [12, 20, 10, 22, 30, 12, 18, 30, 40]);
   /* Accounts */
   const AL = 4 + Math.max(acc.list.length, 1);
@@ -753,7 +756,7 @@ async function exportXlsx() {
   const lws = X.utils.aoa_to_sheet([['Dropdown lists'], []].concat(L)); lws['!cols'] = Array(7).fill({ wch: 22 }); X.utils.book_append_sheet(wb, lws, 'Lists');
   try {
     const out = X.write(wb, { bookType: 'xlsx', type: 'array' });
-    download(new Blob([out], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }), 'Pere_Finance_Tracker_' + stamp() + '.xlsx'); toast('Excel file downloaded');
+    download(new Blob([out], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }), 'BudTracker_Tracker_' + stamp() + '.xlsx'); toast('Excel file downloaded');
   } catch (err) { toast('Could not create the Excel file'); }
 }
 
@@ -1010,7 +1013,7 @@ async function syncNow() {
       changes[k] = []; sent[k] = {};
       ids.forEach(id => {
         const live = db[k].find(x => x.id === id), tomb = (db.tomb[k] || {})[id];
-        if (live) { if (!live.updatedAt) live.updatedAt = nowISO(); changes[k].push(live); sent[k][id] = live.updatedAt; }
+        if (live) { if (!live.updatedAt) live.updatedAt = OLDEST; changes[k].push(live); sent[k][id] = live.updatedAt; }
         else if (tomb) { changes[k].push({ id, deleted: true, updatedAt: tomb.updatedAt, receiptFileId: tomb.receiptFileId || '' }); sent[k][id] = tomb.updatedAt; }
         else delete db.sync.dirty[k][id];
       });
@@ -1132,5 +1135,12 @@ window.addEventListener('pageshow', syncOnForeground, true);
 document.addEventListener('focusin', syncOnForeground, true);
 if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')) {
   window.addEventListener('load', () => { navigator.serviceWorker.register('sw.js').catch(() => { /* offline support unavailable */ }); });
+  // When an updated app version takes over, reload once so the new version (e.g. new name) shows straight away.
+  const hadController = !!navigator.serviceWorker.controller; let reloaded = false;
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (!hadController || reloaded) return;
+    if (document.querySelector('.sheet')) return; // don't interrupt an entry being typed; the next open shows it
+    reloaded = true; location.reload();
+  });
 }
 })();

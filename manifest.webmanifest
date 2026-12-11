@@ -1,6 +1,6 @@
 {
-  "name": "Pere Finance",
-  "short_name": "Pere Finance",
+  "name": "BudTracker",
+  "short_name": "BudTracker",
   "description": "Simple income, expense and business tracker in NZ$",
   "start_url": "./index.html",
   "scope": "./",
