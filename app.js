@@ -1,9 +1,9 @@
-/* BudTracker (formerly Pere Finance) - simple income & expense tracker (NZ$). Vanilla JS, data in localStorage. */
+/* BudTracker (formerly Pere Finance) - simple income & expense tracker (NZ$ by default; each account can have its own currency). Vanilla JS, data in localStorage. */
 'use strict';
 (function () {
-const SECTIONS = ['Grasscut', 'Livestream', 'Scaffold', "Wife's Work", 'Filming', 'Personal/Household'];
+const SECTIONS = ['Grasscut', 'Livestream', 'Scaffold', "Wife's Work", 'Filming', 'Blessing', 'Personal/Household'];
 const TYPES = ['Income', 'Expense'];
-const CATEGORIES = ['Sales/Job income', 'Wages', 'Interest', 'Fuel', 'Equipment & Tools', 'Maintenance & Repairs', 'Insurance', 'Subscriptions', 'Phone & Internet', 'Vehicle', 'Supplies', 'Food', 'Household', 'Other'];
+const CATEGORIES = ['Sales/Job income', 'Blessing', 'Wages', 'Interest', 'Fuel', 'Equipment & Tools', 'Maintenance & Repairs', 'Insurance', 'Subscriptions', 'Phone & Internet', 'Vehicle', 'Supplies', 'Food', 'Household', 'Other'];
 const FREQ = { Weekly: 52, Fortnightly: 26, Monthly: 12, Quarterly: 4, Yearly: 1 };
 const FREQS = Object.keys(FREQ);
 const ASSET_TYPES = ['Vehicle', 'Tool', 'Equipment', 'Camera', 'Scaffold', 'Other'];
@@ -26,10 +26,73 @@ const nowISO = () => new Date().toISOString();
 const COLLS = ['tx', 'accounts', 'insurance', 'subs', 'assets', 'maint', 'gc'];
 const pad = n => String(n).padStart(2, '0');
 function today() { const d = new Date(); return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()); }
-function money(n, signed) {
-  n = r2(num(n)); const neg = n < 0;
-  const s = Math.abs(n).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-  return (neg ? '-' : (signed && n > 0 ? '+' : '')) + 'NZ$' + s;
+/* ---------- currencies ---------- */
+/* [code, symbol, name]. Common ones first. Accounts without a currency are NZD. */
+const CURRENCIES = [
+  ['NZD', 'NZ$', 'New Zealand dollar'], ['AUD', 'A$', 'Australian dollar'], ['USD', 'US$', 'US dollar'],
+  ['EUR', '\u20AC', 'Euro'], ['GBP', '\u00A3', 'British pound'], ['FJD', 'FJ$', 'Fijian dollar'], ['CAD', 'C$', 'Canadian dollar'], ['JPY', '\u00A5', 'Japanese yen'],
+  ['CNY', 'CN\u00A5', 'Chinese yuan'], ['SGD', 'S$', 'Singapore dollar'], ['HKD', 'HK$', 'Hong Kong dollar'], ['WST', 'WS$', 'Samoan tala'], ['TOP', 'T$', 'Tongan pa\u02BBanga'],
+  ['VUV', 'VT ', 'Vanuatu vatu'], ['PGK', 'PGK ', 'Papua New Guinea kina'], ['XPF', 'CFP ', 'CFP franc'], ['PHP', '\u20B1', 'Philippine peso'], ['INR', '\u20B9', 'Indian rupee'],
+  ['ZAR', 'R', 'South African rand'], ['CHF', 'CHF ', 'Swiss franc'], ['KRW', '\u20A9', 'South Korean won'], ['THB', '\u0E3F', 'Thai baht'], ['MYR', 'RM', 'Malaysian ringgit'],
+  ['IDR', 'Rp', 'Indonesian rupiah'], ['AED', 'AED ', 'UAE dirham']
+];
+const CUR_BY = {}; CURRENCIES.forEach(c => { CUR_BY[c[0]] = c; });
+const DEC0 = { JPY: 1, KRW: 1, VUV: 1, XPF: 1 };
+/* Rough NZ$ per 1 unit, used only until live rates have loaded once (totals are then marked approximate). */
+const FALLBACK = { AUD: 1.2, USD: 1.85, EUR: 2.0, GBP: 2.4, FJD: 0.8, CAD: 1.29, JPY: 0.0115, CNY: 0.28, SGD: 1.43, HKD: 0.24, WST: 0.66, TOP: 0.76, PHP: 0.029, INR: 0.02, ZAR: 0.106, CHF: 2.15, THB: 0.055, MYR: 0.445, AED: 0.5 };
+function money(n, signed, cur) {
+  cur = cur || 'NZD'; const d0 = !!DEC0[cur];
+  n = d0 ? Math.round(num(n)) : r2(num(n)); const neg = n < 0;
+  const s = Math.abs(n).toLocaleString('en-US', { minimumFractionDigits: d0 ? 0 : 2, maximumFractionDigits: d0 ? 0 : 2 });
+  return (neg ? '-' : (signed && n > 0 ? '+' : '')) + (CUR_BY[cur] ? CUR_BY[cur][1] : cur + ' ') + s;
+}
+const curLabel = c => (CUR_BY[c] ? CUR_BY[c][1] : c).trim();
+function acctCur(a) { return a && /^[A-Z]{3}$/.test(String(a.currency || '')) ? a.currency : 'NZD'; }
+function curOfName(name) { return name ? acctCur(db.accounts.find(x => x.name === name)) : 'NZD'; }
+/* exchange rates: fetched list (units per 1 NZD) is cached in localStorage; Settings can override per currency (NZ$ per 1 unit) */
+const RKEY = 'budtracker-rates-v1';
+function loadRates() { try { const x = JSON.parse(localStorage.getItem(RKEY)); if (x && x.rates && typeof x.rates === 'object') return x; } catch (e) { /* none */ } return null; }
+let fx = loadRates();
+function rateInfo(cur) {
+  if (!cur || cur === 'NZD') return { rate: 1, kind: 'base' };
+  const m = db.prefs && db.prefs.manualRates ? +db.prefs.manualRates[cur] : 0; if (m > 0 && isFinite(m)) return { rate: m, kind: 'manual' };
+  const u = fx && fx.rates ? +fx.rates[cur] : 0; if (u > 0 && isFinite(u)) return { rate: 1 / u, kind: 'auto', date: fx.date };
+  if (FALLBACK[cur]) return { rate: FALLBACK[cur], kind: 'estimate' };
+  return { rate: 1, kind: 'none' };
+}
+const toNZD = (amt, cur) => num(amt) * rateInfo(cur).rate;
+const txNZD = t => toNZD(t.amount, curOfName(t.account));
+function foreignCurs() { const out = []; db.accounts.forEach(a => { const c = acctCur(a); if (c !== 'NZD' && !out.includes(c)) out.push(c); }); return out; }
+const approx = () => foreignCurs().some(c => { const k = rateInfo(c).kind; return k === 'estimate' || k === 'none'; });
+const ap = () => (approx() ? '\u2248 ' : '');
+function rateText(c) { const r = rateInfo(c).rate; let t = r.toFixed(r < 0.1 ? 5 : 4).replace(/0+$/, ''); if (/\.\d?$/.test(t)) t = t.replace(/\.(\d?)$/, (m, d) => '.' + (d + '00').slice(0, 2)); return t; }
+function shortUTC(iso) { const d = new Date(iso); return isNaN(d) ? '' : d.getUTCDate() + ' ' + MONTHS[d.getUTCMonth()].slice(0, 3); }
+function fxLine(c) {
+  const i = rateInfo(c);
+  return c + '\u2192NZD ' + rateText(c) + ' \u00B7 ' + (i.kind === 'manual' ? 'your rate' : i.kind === 'auto' ? 'updated ' + shortUTC(i.date) : 'rough estimate, not updated yet');
+}
+function fxNoteHTML(id) {
+  const f = foreignCurs(); if (!f.length) return '';
+  return '<p class="small muted fxnote"' + (id ? ' id="' + id + '"' : '') + '>' + f.map(c => esc(fxLine(c))).join('<br>') + (approx() ? '<br><b>Totals are approximate until exchange rates load (needs internet once).</b>' : '') + '</p>';
+}
+let fxBusy = false;
+async function getJSON(url) { const ctl = new AbortController(), tm = setTimeout(() => ctl.abort(), 15000); try { const r = await fetch(url, { signal: ctl.signal, cache: 'no-store' }); if (!r.ok) throw new Error('HTTP ' + r.status); return await r.json(); } finally { clearTimeout(tm); } }
+const goodRates = r => r && typeof r === 'object' && Object.keys(r).some(k => r[k] > 0);
+async function fetchRates() {
+  try { const j = await getJSON('https://open.er-api.com/v6/latest/NZD'); if (j && j.result === 'success' && goodRates(j.rates)) return { rates: j.rates, date: new Date((j.time_last_update_unix || Date.now() / 1000) * 1000).toISOString(), fetched: nowISO(), src: 'open.er-api.com' }; } catch (e) { /* try the backup source */ }
+  const j = await getJSON('https://api.frankfurter.dev/v1/latest?base=NZD');
+  if (!j || !goodRates(j.rates)) throw new Error('no rates');
+  return { rates: Object.assign({ NZD: 1 }, j.rates), date: (j.date || today()) + 'T00:00:00.000Z', fetched: nowISO(), src: 'frankfurter.dev' };
+}
+async function refreshRates(force) {
+  if (fxBusy || !navigator.onLine) return false;
+  if (!force) { if (!foreignCurs().length) return false; if (fx && fx.fetched && Date.now() - Date.parse(fx.fetched) < 6 * 3600 * 1000) return false; }
+  fxBusy = true;
+  try {
+    fx = await fetchRates(); try { localStorage.setItem(RKEY, JSON.stringify(fx)); } catch (e) { /* storage full */ }
+    if (!modal && !isTyping()) render();
+    return true;
+  } catch (e) { return false; } finally { fxBusy = false; }
 }
 function fmtNum(n, dp) { return num(n).toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: dp == null ? 1 : dp }); }
 function fmtDate(s) { if (!s) return ''; const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s); return m ? (+m[3]) + ' ' + MONTHS[+m[2] - 1].slice(0, 3) + ' ' + m[1] : s; }
@@ -64,7 +127,7 @@ function persist() {
   try { localStorage.setItem(KEY, JSON.stringify(db)); return true; }
   catch (e) { toast('Could not save - phone storage may be full'); return false; }
 }
-function save() { const ok = persist(); scheduleSync(); updatePill(); return ok; }
+function save() { const ok = persist(); scheduleSync(); updatePill(); refreshRates(false); return ok; }
 /* every change gets a fresh updatedAt and is queued for sync */
 function markDirty(coll, id) { (db.sync.dirty[coll] = db.sync.dirty[coll] || {})[id] = 1; }
 function touch(coll, rec) { rec.updatedAt = nowISO(); markDirty(coll, rec.id); return rec; }
@@ -119,7 +182,7 @@ function sectionTotals(fn) {
   db.tx.forEach(t => {
     if (!fn(t.date)) return;
     const row = rows.find(r => r.name === t.section) || other;
-    if (t.type === 'Income') row.inc += num(t.amount); else if (t.type === 'Expense') row.exp += num(t.amount);
+    if (t.type === 'Income') row.inc += txNZD(t); else if (t.type === 'Expense') row.exp += txNZD(t);
   });
   if (other.inc || other.exp) rows.push(other);
   rows.forEach(r => { r.inc = r2(r.inc); r.exp = r2(r.exp); r.net = r2(r.inc - r.exp); });
@@ -130,12 +193,13 @@ function accountStats() {
   const list = db.accounts.map(a => {
     let inc = 0, exp = 0;
     db.tx.forEach(t => { if (t.account === a.name) { if (t.type === 'Income') inc += num(t.amount); else if (t.type === 'Expense') exp += num(t.amount); } });
-    return Object.assign({}, a, { inc: r2(inc), exp: r2(exp), bal: r2(num(a.opening) + inc - exp) });
+    const cur = acctCur(a), k = rateInfo(cur).rate, bal = r2(num(a.opening) + inc - exp);
+    return Object.assign({}, a, { cur, inc: r2(inc), exp: r2(exp), bal, balNZD: r2(bal * k), incNZD: r2(inc * k), expNZD: r2(exp * k) });
   });
   const names = new Set(db.accounts.map(a => a.name));
   let un = 0, unCount = 0;
   db.tx.forEach(t => { if (!names.has(t.account)) { unCount++; un += t.type === 'Income' ? num(t.amount) : -num(t.amount); } });
-  return { list, total: r2(sum(list, a => a.bal)), inTotal: r2(sum(list, a => a.inc)), outTotal: r2(sum(list, a => a.exp)), unCount, un: r2(un) };
+  return { list, total: r2(sum(list, a => a.balNZD)), inTotal: r2(sum(list, a => a.incNZD)), outTotal: r2(sum(list, a => a.expNZD)), unCount, un: r2(un) };
 }
 function insTotals() { return { yearly: r2(sum(db.insurance, p => yearly(p.premium, p.frequency))), monthly: r2(sum(db.insurance, p => monthlyEq(p.premium, p.frequency))) }; }
 function subTotals() { const a = db.subs.filter(s => s.active !== false); return { yearly: r2(sum(a, s => yearly(s.cost, s.frequency))), monthly: r2(sum(a, s => monthlyEq(s.cost, s.frequency))) }; }
@@ -145,7 +209,7 @@ function gcTotals(fn) {
   const l = db.gc.filter(e => fn(e.date));
   return { km: sum(l, gcKm), litres: sum(l, e => e.litres), fuel: r2(sum(l, e => e.fuelCost)), purch: r2(sum(l, e => e.purchaseCost)) };
 }
-function spentCat(cat) { return r2(sum(db.tx.filter(t => t.type === 'Expense' && t.category === cat && inPeriod(t.date)), t => t.amount)); }
+function spentCat(cat) { return r2(sum(db.tx.filter(t => t.type === 'Expense' && t.category === cat && inPeriod(t.date)), t => txNZD(t))); }
 
 /* ---------- toast / confirm ---------- */
 let toastTimer;
@@ -170,7 +234,7 @@ function fieldHTML(f, v) {
     const cls = f.type === 'chips' ? 'chips' : 'seg';
     inner = '<div class="' + cls + '" id="' + id + '" data-k="' + f.k + '" data-v="' + esc(v) + '">' + f.opts.map(o => '<button type="button" class="' + (f.type === 'chips' ? 'chip' : '') + (o === v ? ' on' : '') + '" data-opt="' + esc(o) + '" data-tone="' + esc(o) + '" aria-pressed="' + (o === v) + '">' + esc(o) + '</button>').join('') + '</div>';
   } else if (f.type === 'select') {
-    inner = '<select id="' + id + '">' + (f.blank != null ? '<option value="">' + esc(f.blank) + '</option>' : '') + f.opts.map(o => '<option value="' + esc(o) + '"' + (o === v ? ' selected' : '') + '>' + esc(o) + '</option>').join('') + '</select>';
+    inner = '<select id="' + id + '">' + (f.blank != null ? '<option value="">' + esc(f.blank) + '</option>' : '') + f.opts.map(o => '<option value="' + esc(o) + '"' + (o === v ? ' selected' : '') + '>' + esc(f.labels && f.labels[o] ? f.labels[o] : o) + '</option>').join('') + '</select>';
   } else if (f.type === 'textarea') {
     inner = '<textarea id="' + id + '" rows="2">' + esc(v) + '</textarea>';
   } else if (f.type === 'date') {
@@ -208,7 +272,7 @@ function openForm(spec) {
   document.body.appendChild(el); document.body.classList.add('noscroll');
   history.pushState({ m: 1 }, '');
   modal = { el, spec };
-  const api = { set: (k, v) => setField(spec, el, k, v), pv: h => { const p = $('#formPv', el); if (p) p.innerHTML = h; } };
+  const api = { set: (k, v) => setField(spec, el, k, v), pv: h => { const p = $('#formPv', el); if (p) p.innerHTML = h; }, label: (k, t) => { const l = $('label[for="f_' + k + '"]', el), f = spec.fields.find(x => x.k === k); if (l) l.textContent = t + (f && f.req ? ' *' : ''); } };
   const changed = k => { const v = readValues(spec, el); if (spec.onChange) spec.onChange(v, api, k); if (spec.preview) api.pv(spec.preview(readValues(spec, el))); };
   if (spec.preview) api.pv(spec.preview(readValues(spec, el)));
   el.addEventListener('input', e => { const k = e.target.id && e.target.id.slice(2); if (k) changed(k); });
@@ -262,7 +326,7 @@ function txForm(t) {
     values: vals,
     fields: [
       { k: 'type', label: 'Type', type: 'seg', opts: TYPES },
-      { k: 'amount', label: 'Amount (NZ$)', type: 'money', req: true, ph: '0.00', cls: 'amount' },
+      { k: 'amount', label: 'Amount (' + curLabel(curOfName(vals.account)) + ')', type: 'money', req: true, ph: '0.00', cls: 'amount' },
       { k: 'section', label: 'Section', type: 'chips', opts: secOpts },
       { k: 'category', label: 'Category', type: 'select', opts: catOpts },
       { k: 'account', label: 'Account', type: 'select', opts: accOpts, blank: accOpts.length ? '(no account)' : '(no accounts yet - add one in Accounts)' },
@@ -270,7 +334,7 @@ function txForm(t) {
       { k: 'description', label: 'Description', type: 'text', ph: 'e.g. Fuel for mower' },
       { k: 'notes', label: 'Notes', type: 'textarea' }
     ],
-    onChange: (v, api, k) => { if (k === 'type' && v.type !== type0Ref.t) { type0Ref.t = v.type; api.set('category', db.prefs.cat[v.type] || 'Other'); } },
+    onChange: (v, api, k) => { if (k === 'account') api.label('amount', 'Amount (' + curLabel(curOfName(v.account)) + ')'); if (k === 'type' && v.type !== type0Ref.t) { type0Ref.t = v.type; api.set('category', db.prefs.cat[v.type] || 'Other'); } },
     onSave: async v => {
       const amt = parseNum(v.amount);
       if (!isFinite(amt) || amt <= 0) return 'Enter an amount greater than 0.';
@@ -287,7 +351,7 @@ function txForm(t) {
       upsert('tx', t, rec);
       db.prefs.section = v.section; if (v.account) db.prefs.account = v.account; db.prefs.cat[v.type] = v.category;
       if (!save()) return 'Could not save.';
-      toast(t ? 'Saved changes' : (v.type === 'Income' ? 'Income added: ' : 'Expense added: ') + money(rec.amount));
+      toast(t ? 'Saved changes' : (v.type === 'Income' ? 'Income added: ' : 'Expense added: ') + money(rec.amount, false, curOfName(rec.account)));
     },
     onDelete: t ? () => { removeRec('tx', t.id); save(); toast('Transaction deleted'); } : null
   });
@@ -296,20 +360,24 @@ function txForm(t) {
 function nameTaken(list, name, self, key) { return list.some(x => x !== self && String(x[key || 'name']).trim().toLowerCase() === name.toLowerCase()); }
 
 function accountForm(a) {
+  const curOpts = CURRENCIES.map(c => c[0]); if (a && !curOpts.includes(acctCur(a))) curOpts.push(acctCur(a));
+  const curLabels = {}; CURRENCIES.forEach(c => { curLabels[c[0]] = c[0] + ' \u2013 ' + c[2] + ' (' + c[1].trim() + ')'; });
   openForm({
     title: a ? 'Edit account' : 'Add account', focus: a ? null : 'name', deleteMsg: 'Delete this account? Its transactions are kept but will no longer count toward any balance.',
-    values: a ? { name: a.name, bank: a.bank || '', opening: a.opening === '' || a.opening == null ? '' : String(a.opening), notes: a.notes || '' } : { name: '', bank: '', opening: '', notes: '' },
+    values: a ? { name: a.name, currency: acctCur(a), bank: a.bank || '', opening: a.opening === '' || a.opening == null ? '' : String(a.opening), notes: a.notes || '' } : { name: '', currency: 'NZD', bank: '', opening: '', notes: '' },
     fields: [
       { k: 'name', label: 'Account name', type: 'text', req: true, ph: 'e.g. BCI Everyday' },
+      { k: 'currency', label: 'Currency', type: 'select', opts: curOpts, labels: curLabels, hint: 'Balances and transactions for this account show in this currency. Totals are converted to NZ$. Changing it later does not convert existing amounts.' },
       { k: 'bank', label: 'Bank', type: 'text', ph: 'e.g. Bank of the Cook Islands' },
-      { k: 'opening', label: 'Opening balance (NZ$)', type: 'money', ph: '0.00', hint: 'What was in the account when you started using this app. Can be negative.' },
+      { k: 'opening', label: 'Opening balance (' + curLabel(acctCur(a)) + ')', type: 'money', ph: '0.00', hint: 'What was in the account when you started using this app. Can be negative.' },
       { k: 'notes', label: 'Notes', type: 'textarea' }
     ],
+    onChange: (v, api, k) => { if (k === 'currency') api.label('opening', 'Opening balance (' + curLabel(v.currency) + ')'); },
     onSave: v => {
       const name = v.name.trim(); if (!name) return 'Enter an account name.';
       if (nameTaken(db.accounts, name, a)) return 'You already have an account with that name.';
       let op = 0; if (v.opening.trim() !== '') { op = parseNum(v.opening); if (!isFinite(op)) return 'Opening balance must be a number.'; }
-      const rec = { name, bank: v.bank.trim(), opening: r2(op), notes: v.notes.trim() };
+      const rec = { name, currency: /^[A-Z]{3}$/.test(v.currency) ? v.currency : 'NZD', bank: v.bank.trim(), opening: r2(op), notes: v.notes.trim() };
       const old = a ? a.name : name; upsert('accounts', a, rec); if (a && old !== name) { db.tx.forEach(t => { if (t.account === old) { t.account = name; touch('tx', t); } }); db.subs.forEach(s => { if (s.account === old) { s.account = name; touch('subs', s); } }); if (db.prefs.account === old) db.prefs.account = name; }
       save(); toast('Account saved');
     },
@@ -470,12 +538,12 @@ function homeHTML() {
   const assetsVal = r2(sum(db.assets, a => a.value)), gc = gcTotals(inPeriod);
   let h = '<div class="card"><div class="seg" role="tablist">' + ['month', 'year', 'all'].map(m => '<button data-act="pmode" data-v="' + m + '" class="' + (p.mode === m ? 'on' : '') + '">' + { month: 'Month', year: 'Year', all: 'All' }[m] + '</button>').join('') + '</div>' +
     '<div class="period"><button class="iconbtn" data-act="pprev" aria-label="Previous"' + (p.mode === 'all' ? ' disabled style="opacity:.3"' : '') + '>&#8249;</button><div class="lbl" id="plabel">' + esc(periodLabel()) + '</div><button class="iconbtn" data-act="pnext" aria-label="Next"' + (p.mode === 'all' ? ' disabled style="opacity:.3"' : '') + '>&#8250;</button></div></div>';
-  h += '<div class="card hero"><div class="muted small">Net - all sections</div><div class="big num ' + tone(st.total.net) + '" id="heroNet">' + money(st.total.net) + '</div>' +
+  h += '<div class="card hero"><div class="muted small">Net - all sections</div><div class="big num ' + tone(st.total.net) + '" id="heroNet">' + ap() + money(st.total.net) + '</div>' +
     '<div class="two"><div><span class="muted small">Income</span><b class="num pos">' + money(st.total.inc) + '</b></div><div><span class="muted small">Expenses</span><b class="num neg">' + money(st.total.exp) + '</b></div></div></div>';
   if (!db.tx.length) h += '<div class="card">' + emptyHTML('Nothing recorded yet. Tap + Add to enter what you received or spent.', '+ Add first entry', 'add') + '</div>';
   h += '<div class="card"><h2>By section</h2>' + st.rows.map(r => '<div class="row" data-sec="' + esc(r.name) + '"><div class="l"><div class="t">' + esc(r.name) + '</div><div class="s num">In ' + money(r.inc) + ' &middot; Out ' + money(r.exp) + '</div></div><div class="r num ' + tone(r.net) + '">' + money(r.net) + '</div></div>').join('') +
     '<div class="row"><div class="l"><div class="t">Total</div></div><div class="r num ' + tone(st.total.net) + '">' + money(st.total.net) + '</div></div></div>';
-  h += '<div class="card"><h2>Where you stand now</h2><a class="kv" href="#/accounts"><span>Account balances</span><b class="num ' + tone(acc.total) + '" id="homeAcc">' + money(acc.total) + '</b></a><a class="kv" href="#/assets"><span>Assets value (est.)</span><b class="num" id="homeAssets">' + money(assetsVal) + '</b></a><div class="small muted" style="margin-top:6px">Not limited to the period above.</div></div>';
+  h += '<div class="card"><h2>Where you stand now</h2><a class="kv" href="#/accounts"><span>Account balances</span><b class="num ' + tone(acc.total) + '" id="homeAcc">' + ap() + money(acc.total) + '</b></a><a class="kv" href="#/assets"><span>Assets value (est.)</span><b class="num" id="homeAssets">' + money(assetsVal) + '</b></a><div class="small muted" style="margin-top:6px">Not limited to the period above.</div>' + fxNoteHTML('homeFx') + '</div>';
   h += '<div class="card"><h2>Insurance &amp; subscriptions</h2><div class="grid3"><span></span><span class="h">Monthly</span><span class="h">Yearly</span>' +
     '<a href="#/insurance">Insurance (policies)</a><span class="n num" id="insM">' + money(ins.monthly) + '</span><span class="n num" id="insY">' + money(ins.yearly) + '</span>' +
     '<a href="#/subs">Subscriptions (active)</a><span class="n num" id="subM">' + money(sub.monthly) + '</span><span class="n num" id="subY">' + money(sub.yearly) + '</span></div>' +
@@ -486,7 +554,7 @@ function homeHTML() {
 }
 function txRowHTML(t) {
   const inc = t.type === 'Income';
-  return '<button class="row" data-act="edittx" data-id="' + t.id + '"><div class="l"><div class="t">' + esc(t.description || t.category || '(no description)') + '</div><div class="s">' + esc(fmtDate(t.date)) + ' &middot; ' + esc(t.section) + (t.description && t.category ? ' &middot; ' + esc(t.category) : '') + (t.account ? ' &middot; ' + esc(t.account) : '') + (t.receiptId || t.receiptFileId ? ' &middot; <span title="Receipt photo">&#129534; receipt</span>' : '') + '</div></div><div class="r num ' + (inc ? 'pos' : 'neg') + '">' + (inc ? '+' : '-') + money(t.amount).replace('-', '') + '</div></button>';
+  return '<button class="row" data-act="edittx" data-id="' + t.id + '"><div class="l"><div class="t">' + esc(t.description || t.category || '(no description)') + '</div><div class="s">' + esc(fmtDate(t.date)) + ' &middot; ' + esc(t.section) + (t.description && t.category ? ' &middot; ' + esc(t.category) : '') + (t.account ? ' &middot; ' + esc(t.account) : '') + (t.receiptId || t.receiptFileId ? ' &middot; <span title="Receipt photo">&#129534; receipt</span>' : '') + '</div></div><div class="r num ' + (inc ? 'pos' : 'neg') + '">' + (inc ? '+' : '-') + money(t.amount, false, curOfName(t.account)).replace('-', '') + '</div></button>';
 }
 function filteredTx() {
   const f = ui.txf, q = f.q.trim().toLowerCase();
@@ -494,12 +562,13 @@ function filteredTx() {
     (!q || [t.description, t.category, t.account, t.notes, t.section].some(x => String(x || '').toLowerCase().includes(q)))).sort(byDateDesc);
 }
 function txListHTML() {
-  const list = filteredTx(), inc = r2(sum(list.filter(t => t.type === 'Income'), t => t.amount)), exp = r2(sum(list.filter(t => t.type === 'Expense'), t => t.amount));
+  const list = filteredTx(), inc = r2(sum(list.filter(t => t.type === 'Income'), txNZD)), exp = r2(sum(list.filter(t => t.type === 'Expense'), txNZD));
   if (!db.tx.length) return '<div class="card">' + emptyHTML('No transactions yet.', '+ Add first entry', 'add') + '</div>';
   if (!list.length) return '<div class="card"><div class="empty">No transactions match these filters.</div></div>';
   const shown = list.slice(0, ui.txf.limit);
-  return summaryCards([{ l: 'Income', v: money(inc), tone: 'pos' }, { l: 'Expenses', v: money(exp), tone: 'neg' }, { l: 'Net (' + list.length + ')', v: money(inc - exp), tone: tone(inc - exp) }]) +
-    '<div class="card">' + shown.map(txRowHTML).join('') + '</div>' + (list.length > shown.length ? '<button class="btn block" data-act="moretx">Show more (' + (list.length - shown.length) + ' older)</button>' : '');
+  const mixed = list.some(t => curOfName(t.account) !== 'NZD');
+  return summaryCards([{ l: 'Income', v: ap() + money(inc), tone: 'pos' }, { l: 'Expenses', v: ap() + money(exp), tone: 'neg' }, { l: 'Net (' + list.length + ')', v: ap() + money(inc - exp), tone: tone(inc - exp) }]) +
+    (mixed ? '<p class="small muted fxnote" style="margin:-4px 0 10px">Totals above are in NZ$. Amounts from other-currency accounts are converted.</p>' : '') + '<div class="card">' + shown.map(txRowHTML).join('') + '</div>' + (list.length > shown.length ? '<button class="btn block" data-act="moretx">Show more (' + (list.length - shown.length) + ' older)</button>' : '');
 }
 function txHTML() {
   const f = ui.txf;
@@ -509,10 +578,14 @@ function txHTML() {
 }
 function accountsHTML() {
   const a = accountStats();
-  let h = summaryCards([{ l: 'Total balance', v: money(a.total), tone: tone(a.total) }, { l: 'Money in', v: money(a.inTotal), tone: 'pos' }, { l: 'Money out', v: money(a.outTotal), tone: 'neg' }]);
+  const fc = foreignCurs().length > 0, A = ap();
+  let h = summaryCards([{ l: fc ? 'Total (NZ$)' : 'Total balance', v: A + money(a.total), tone: tone(a.total) }, { l: 'Money in', v: A + money(a.inTotal), tone: 'pos' }, { l: 'Money out', v: A + money(a.outTotal), tone: 'neg' }]);
   h += '<button class="btn primary block" data-act="addacc">+ Add account</button>';
   if (!a.list.length) return h + '<div class="card">' + emptyHTML('No accounts yet. Add your bank or cash accounts with their opening balance, then pick one when you add income or expenses.') + '</div>';
-  h += '<div class="card">' + a.list.map(x => '<button class="row" data-act="editacc" data-id="' + x.id + '"><div class="l"><div class="t">' + esc(x.name) + '</div><div class="s num">' + (x.bank ? esc(x.bank) + ' &middot; ' : '') + 'Opening ' + money(x.opening) + '</div><div class="s num">In ' + money(x.inc) + ' &middot; Out ' + money(x.exp) + '</div></div><div class="r num ' + tone(x.bal) + '">' + money(x.bal) + '<small>current</small></div></button>').join('') + '</div>';
+  h += '<div class="card">' + a.list.map(x => {
+    const foreign = x.cur !== 'NZD', m = v => money(v, false, x.cur);
+    return '<button class="row" data-act="editacc" data-id="' + x.id + '"><div class="l"><div class="t">' + esc(x.name) + (foreign ? '<span class="curtag">' + esc(x.cur) + '</span>' : '') + '</div><div class="s num">' + (x.bank ? esc(x.bank) + ' &middot; ' : '') + 'Opening ' + m(x.opening) + '</div><div class="s num">In ' + m(x.inc) + ' &middot; Out ' + m(x.exp) + '</div></div><div class="r num ' + tone(x.bal) + '">' + m(x.bal) + (foreign ? '<small class="eq">' + ap() + '\u2248 ' + money(x.balNZD) + '</small>' : '') + '<small>current</small></div></button>';
+  }).join('') + '</div>' + fxNoteHTML('acctFx');
   if (a.unCount) h += '<p class="small muted">' + a.unCount + ' transaction' + (a.unCount > 1 ? 's have' : ' has') + ' no matching account (net ' + money(a.un) + ') and ' + (a.unCount > 1 ? 'are' : 'is') + ' not counted in balances.</p>';
   return h;
 }
@@ -561,7 +634,7 @@ function gcHTML() {
 }
 function moreHTML() {
   const items = [['insurance', '🛡️', 'Insurance', db.insurance.length], ['subs', '🔁', 'Subscriptions', db.subs.length], ['assets', '🧰', 'Assets', db.assets.length], ['maint', '🔧', 'Maintenance', db.maint.length], ['gc', '🚜', 'Grasscut Log', db.gc.length], ['backup', '💾', 'Backup & Export', ''], ['settings', '🔄', 'Sync & settings', db.sync.connected ? 'On' : 'Off']];
-  return '<div class="card more">' + items.map(i => '<a href="#/' + i[0] + '"><span class="ic">' + i[1] + '</span><span>' + esc(i[2]) + '</span><span class="c">' + i[3] + ' &#8250;</span></a>').join('') + '</div><p class="small muted">BudTracker &middot; amounts in NZ$ &middot; ' + (syncOn() ? 'saved on this phone and synced privately with Google.' : 'your data is stored on this phone only.') + '</p>';
+  return '<div class="card more">' + items.map(i => '<a href="#/' + i[0] + '"><span class="ic">' + i[1] + '</span><span>' + esc(i[2]) + '</span><span class="c">' + i[3] + ' &#8250;</span></a>').join('') + '</div><p class="small muted">BudTracker &middot; amounts in NZ$ unless an account has its own currency &middot; ' + (syncOn() ? 'saved on this phone and synced privately with Google.' : 'your data is stored on this phone only.') + '</p>';
 }
 function backupHTML() {
   const total = ['tx', 'accounts', 'insurance', 'subs', 'assets', 'maint', 'gc'].reduce((a, k) => a + db[k].length, 0);
@@ -622,6 +695,13 @@ document.addEventListener('click', async e => {
     case 'editmaint': maintForm(find(db.maint, id)); break;
     case 'addgc': gcForm(null); break;
     case 'editgc': gcForm(find(db.gc, id)); break;
+    case 'saverates': {
+      const man = Object.assign({}, db.prefs.manualRates || {}); let bad = '';
+      foreignCurs().forEach(c => { const el = $('#mr_' + c); if (!el) return; const t = el.value.trim(); if (t === '') { delete man[c]; return; } const v = parseNum(t); if (!isFinite(v) || v <= 0) bad = c; else man[c] = v; });
+      if (bad) { toast('Enter a rate above 0 for ' + bad); break; }
+      db.prefs.manualRates = man; save(); toast('Exchange rates saved'); render(); break;
+    }
+    case 'refreshrates': { const ok = await refreshRates(true); toast(ok ? 'Exchange rates updated' : (navigator.onLine ? 'Could not get rates - using the saved ones' : 'You are offline - using the saved rates')); if (!modal && !isTyping()) render(); break; }
     case 'xlsx': exportXlsx(); break;
     case 'sconnect': connectSync(); break;
     case 'ssync': if (!navigator.onLine) toast('You are offline - changes will sync when back online'); syncNow(); break;
@@ -717,14 +797,14 @@ async function exportXlsx() {
   dash.push(['Grasscut kilometres this period', N(r2(gcp.km))], ['Grasscut fuel cost this period', M(gcp.fuel)]);
   const dws = X.utils.aoa_to_sheet(dash); dws['!cols'] = [{ wch: 42 }, { wch: 16 }, { wch: 16 }, { wch: 16 }]; X.utils.book_append_sheet(wb, dws, 'Dashboard');
   /* Transactions */
-  add('Transactions', 'Transactions', 'Exported from the BudTracker app. Amounts are positive; Type says Income or Expense.', ['Date', 'Section', 'Type', 'Category', 'Description', 'Amount', 'Account', 'Notes', 'Receipt'],
-    txs.map(t => [D(t.date), S(t.section), S(t.type), S(t.category), S(t.description), M(t.amount), S(t.account), S(t.notes), S(t.receiptUrl || (t.receiptId ? 'Photo on phone' : ''))]), [12, 20, 10, 22, 30, 12, 18, 30, 40]);
+  add('Transactions', 'Transactions', 'Exported from the BudTracker app. Amounts are positive, in the account currency (see Currency); Type says Income or Expense.', ['Date', 'Section', 'Type', 'Category', 'Description', 'Amount', 'Account', 'Notes', 'Receipt', 'Currency', 'Amount (NZ$)'],
+    txs.map(t => [D(t.date), S(t.section), S(t.type), S(t.category), S(t.description), M(t.amount), S(t.account), S(t.notes), S(t.receiptUrl || (t.receiptId ? 'Photo on phone' : '')), S(curOfName(t.account)), M(r2(txNZD(t)))]), [12, 20, 10, 22, 30, 12, 18, 30, 40, 10, 14]);
   /* Accounts */
   const AL = 4 + Math.max(acc.list.length, 1);
   const tr = (col) => `Transactions!$${col}$5:$${col}$${TL}`;
-  add('Accounts', 'Accounts', 'Money in, money out and current balance are calculated from Transactions.', ['Account name', 'Bank', 'Opening balance', 'Money in', 'Money out', 'Current balance', 'Notes'],
-    acc.list.map((a, i) => { const r = i + 5; return [S(a.name), S(a.bank), M(a.opening), F(`IF(A${r}="","",SUMIFS(${tr('F')},${tr('G')},A${r},${tr('C')},"Income"))`, a.inc, 1), F(`IF(A${r}="","",SUMIFS(${tr('F')},${tr('G')},A${r},${tr('C')},"Expense"))`, a.exp, 1), F(`IF(A${r}="","",IF(C${r}="",0,C${r})+D${r}-E${r})`, a.bal, 1), S(a.notes)]; }),
-    [22, 24, 16, 14, 14, 16, 30], [{ at: 'I4', rows: [['TOTALS'], ['All current balances', F(`SUM(F5:F${AL})`, acc.total, 1)], ['All money in', F(`SUM(D5:D${AL})`, acc.inTotal, 1)], ['All money out', F(`SUM(E5:E${AL})`, acc.outTotal, 1)]] }]);
+  add('Accounts', 'Accounts', 'Money in, money out and current balance are calculated from Transactions.', ['Account name', 'Bank', 'Opening balance', 'Money in', 'Money out', 'Current balance', 'Notes', 'Currency', 'Balance (NZ$)'],
+    acc.list.map((a, i) => { const r = i + 5; return [S(a.name), S(a.bank), M(a.opening), F(`IF(A${r}="","",SUMIFS(${tr('F')},${tr('G')},A${r},${tr('C')},"Income"))`, a.inc, 1), F(`IF(A${r}="","",SUMIFS(${tr('F')},${tr('G')},A${r},${tr('C')},"Expense"))`, a.exp, 1), F(`IF(A${r}="","",IF(C${r}="",0,C${r})+D${r}-E${r})`, a.bal, 1), S(a.notes), S(a.cur), M(a.balNZD)]; }),
+    [22, 24, 16, 14, 14, 16, 30, 10, 16], [{ at: 'K4', rows: [['TOTALS (NZ$)'], ['All current balances', F(`SUM(I5:I${AL})`, acc.total, 1)], ['All money in', foreignCurs().length ? M(acc.inTotal) : F(`SUM(D5:D${AL})`, acc.inTotal, 1)], ['All money out', foreignCurs().length ? M(acc.outTotal) : F(`SUM(E5:E${AL})`, acc.outTotal, 1)]] }]);
   /* Insurance */
   const IL = 4 + Math.max(db.insurance.length, 1);
   const yf = (c, f, g) => `IF(OR(${g}="",${c}="",${f}=""),"",IF(${f}="Weekly",${c}*52,IF(${f}="Fortnightly",${c}*26,IF(${f}="Monthly",${c}*12,IF(${f}="Quarterly",${c}*4,IF(${f}="Yearly",${c},""))))))`;
@@ -1055,6 +1135,17 @@ function updatePill() {
   p.hidden = false; p.className = 'pill ' + i.c; p.textContent = i.t;
 }
 function ago(iso) { if (!iso) return 'never'; const s = Math.round((Date.now() - Date.parse(iso)) / 1000); if (s < 60) return 'just now'; if (s < 3600) return Math.round(s / 60) + ' min ago'; if (s < 86400) return Math.round(s / 3600) + ' h ago'; return fmtDate(iso.slice(0, 10)); }
+function ratesCardHTML() {
+  const f = foreignCurs();
+  let h = '<div class="card" id="ratesCard"><h2>Currencies &amp; exchange rates</h2>';
+  if (!f.length) return h + '<p class="small muted" style="margin:0">All your accounts are in NZ$. To use another currency (for example an Australian account in AUD), open Accounts, tap an account and choose its Currency. Its exchange rate will appear here.</p></div>';
+  h += '<p class="small muted" style="margin-top:0">Rates are fetched free when you are online (open.er-api.com, backup frankfurter.dev) and saved on this device, so the app still works offline. To use your own rate instead, type it below (NZ$ for 1 unit) and tap Save. Leave a box empty to use the automatic rate. Your own rates stay on this device.</p>';
+  f.forEach(c => {
+    const man = db.prefs.manualRates && db.prefs.manualRates[c] ? String(db.prefs.manualRates[c]) : '';
+    h += '<div class="field"><label for="mr_' + c + '">' + c + ' → NZD (NZ$ for 1 ' + c + ')</label><input id="mr_' + c + '" type="text" inputmode="decimal" autocomplete="off" placeholder="Automatic" value="' + esc(man) + '"><div class="hint" id="mrh_' + c + '">' + esc(fxLine(c)) + '</div></div>';
+  });
+  return h + '<button class="btn primary block" data-act="saverates">Save my rates</button><button class="btn block" data-act="refreshrates">Refresh rates now</button><div id="ratesMsg"></div></div>';
+}
 function settingsHTML() {
   const s = db.sync, on = syncOn(), i = pillInfo();
   const nRc = db.tx.filter(t => t.receiptId || t.receiptFileId).length;
@@ -1067,6 +1158,7 @@ function settingsHTML() {
     '<div class="field"><label for="sKey">Sync key</label><input id="sKey" type="password" autocomplete="off" placeholder="Paste the key from setup" value="' + esc(s.key) + '"></div>' +
     '<div id="sMsg"></div><button class="btn ' + (on ? '' : 'primary ') + 'block" data-act="sconnect">' + (on ? 'Save and reconnect' : 'Connect and sync') + '</button>' +
     (on ? '<button class="btn danger block" data-act="sdisc">Stop syncing on this phone</button>' : '') + '</div>' +
+    ratesCardHTML() +
     '<div class="card"><h2>Receipts</h2><div class="kv"><span>Transactions with a receipt photo</span><b>' + nRc + '</b></div><div class="small muted">Photos are kept on this phone and, when sync is on, uploaded to the "Pere Finance Receipts" folder in Google Drive.</div></div>';
 }
 function b64urlDecode(s) {
@@ -1120,15 +1212,16 @@ async function connectSync() {
 }
 
 /* ---------- boot ---------- */
-window.__pf = { get db() { return db; }, ui, money, sectionTotals, accountStats, syncNow: () => syncNow(), parseReceipt, idbGet, get syncing() { return syncing; } };
+window.__pf = { get db() { return db; }, ui, money, sectionTotals, accountStats, rateInfo, toNZD, acctCur, refreshRates, get fx() { return fx; },  syncNow: () => syncNow(), parseReceipt, idbGet, get syncing() { return syncing; } };
 const fromSetup = handleSetupIfPresent();
 route();
 updatePill();
 if (syncOn() && !fromSetup) setTimeout(syncNow, 300);
+setTimeout(() => refreshRates(false), 600);
 setInterval(() => { if (document.visibilityState === 'visible') { if (syncOn()) syncNow(); if (ui.route === 'settings' && !isTyping()) render(); } }, 45000);
-window.addEventListener('online', () => { updatePill(); syncNow(); });
+window.addEventListener('online', () => { updatePill(); syncNow(); refreshRates(false); });
 window.addEventListener('offline', () => { if (syncOn()) syncState = 'offline'; updatePill(); });
-function syncOnForeground() { if (syncOn()) syncNow(); }
+function syncOnForeground() { if (syncOn()) syncNow(); refreshRates(false); }
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') syncOnForeground(); });
 window.addEventListener('focus', syncOnForeground, true);
 window.addEventListener('pageshow', syncOnForeground, true);

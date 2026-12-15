@@ -125,3 +125,7 @@ input:focus,select:focus,textarea:focus{outline:2px solid var(--accent);border-c
 .viewer{position:fixed;inset:0;z-index:50;background:rgba(0,0,0,.92);display:flex;align-items:center;justify-content:center;padding:calc(env(safe-area-inset-top) + 56px) 8px calc(env(safe-area-inset-bottom) + 16px)}
 .viewer img{max-width:100%;max-height:100%;object-fit:contain}
 .viewer-x{position:absolute;top:calc(env(safe-area-inset-top) + 10px);right:12px;background:#333;color:#fff}
+.curtag{display:inline-block;font-size:11px;font-weight:700;background:var(--chip);color:var(--muted);border-radius:6px;padding:1px 6px;margin-left:8px;vertical-align:1px;white-space:nowrap}
+.fxnote{margin:8px 0 0;line-height:1.5}
+.row .r small.eq{color:var(--text);font-weight:600;font-size:13px}
+.sum .card b{font-size:clamp(12px,4vw,15px)}
