@@ -3,7 +3,7 @@
 (function () {
 const SECTIONS = ['Grasscut', 'Livestream', 'Scaffold', "Wife's Work", 'Filming', 'Blessing', 'Personal/Household'];
 const TYPES = ['Income', 'Expense'];
-const CATEGORIES = ['Sales/Job income', 'Blessing', 'Wages', 'Interest', 'Fuel', 'Equipment & Tools', 'Maintenance & Repairs', 'Insurance', 'Subscriptions', 'Phone & Internet', 'Vehicle', 'Supplies', 'Food', 'Household', 'Other'];
+const CATEGORIES = ['Sales/Job income', 'Blessing', 'Wages', 'Interest', 'Fuel', 'Equipment & Tools', 'Maintenance & Repairs', 'Insurance', 'Health Insurance (Hubby)', 'Health Insurance (Wife)', 'Life Insurance (Hubby)', 'Life Insurance (Wife)', 'Subscriptions', 'Phone & Internet', 'Vehicle', 'Supplies', 'Food', 'Household', 'Other'];
 const FREQ = { Weekly: 52, Fortnightly: 26, Monthly: 12, Quarterly: 4, Yearly: 1 };
 const FREQS = Object.keys(FREQ);
 const ASSET_TYPES = ['Vehicle', 'Tool', 'Equipment', 'Camera', 'Scaffold', 'Other'];
@@ -209,7 +209,9 @@ function gcTotals(fn) {
   const l = db.gc.filter(e => fn(e.date));
   return { km: sum(l, gcKm), litres: sum(l, e => e.litres), fuel: r2(sum(l, e => e.fuelCost)), purch: r2(sum(l, e => e.purchaseCost)) };
 }
-function spentCat(cat) { return r2(sum(db.tx.filter(t => t.type === 'Expense' && t.category === cat && inPeriod(t.date)), t => txNZD(t))); }
+/* 'Insurance' spend includes every category with "insurance" in its name (Health/Life Insurance (Hubby/Wife) ...). Other categories match exactly. */
+const inCat = (c, cat) => cat === 'Insurance' ? /insurance/i.test(String(c || '')) : c === cat;
+function spentCat(cat) { return r2(sum(db.tx.filter(t => t.type === 'Expense' && inCat(t.category, cat) && inPeriod(t.date)), t => txNZD(t))); }
 
 /* ---------- toast / confirm ---------- */
 let toastTimer;
@@ -945,10 +947,18 @@ const CAT_KEYS = [
   ['Supplies', /stationery|office|supplies|printing|\bink\b|paper|cable|tape/i],
   ['Household', /kitchen|furniture|homeware|cleaning|laundry|household/i]
 ];
+/* Health/medical insurance maps to a person's health category only when the receipt clearly names one person (Hubby/Alex or Wife); otherwise plain 'Insurance'. */
+function refineInsurance(text, cat) {
+  if (cat !== 'Insurance' || !/health|medical/i.test(text)) return cat;
+  const alex = /\bhubby\b|\balex\b|\bpere\b/i.test(text), wife = /\bwife\b/i.test(text);
+  if (alex && !wife) return 'Health Insurance (Hubby)';
+  if (wife && !alex) return 'Health Insurance (Wife)';
+  return 'Insurance';
+}
 function suggestCategory(text) {
   let best = null, bestN = 0;
   CAT_KEYS.forEach(([cat, re]) => { const n = (text.match(new RegExp(re.source, 'gi')) || []).length; if (n > bestN) { best = cat; bestN = n; } });
-  return best;
+  return refineInsurance(text, best);
 }
 function parseReceipt(text, todayStr) {
   const lines = String(text || '').split(/\r?\n/).map(s => s.replace(/\s+/g, ' ').trim()).filter(Boolean);
@@ -1212,7 +1222,7 @@ async function connectSync() {
 }
 
 /* ---------- boot ---------- */
-window.__pf = { get db() { return db; }, ui, money, sectionTotals, accountStats, rateInfo, toNZD, acctCur, refreshRates, get fx() { return fx; },  syncNow: () => syncNow(), parseReceipt, idbGet, get syncing() { return syncing; } };
+window.__pf = { get db() { return db; }, ui, money, sectionTotals, accountStats, rateInfo, toNZD, acctCur, spentCat, refreshRates, get fx() { return fx; },  syncNow: () => syncNow(), parseReceipt, idbGet, get syncing() { return syncing; } };
 const fromSetup = handleSetupIfPresent();
 route();
 updatePill();
