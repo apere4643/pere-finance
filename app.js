@@ -110,7 +110,9 @@ function blank() {
 }
 function blankSync() { return { url: '', key: '', connected: false, since: 0, dirty: {}, lastOk: null, lastErr: '' }; }
 /* ---------- attachments: each entry holds a list of photos/PDFs. The bytes live in IndexedDB (database "pere-finance"), keyed by attachment id. ---------- */
-const MAX_PDF_WARN = 10 * 1024 * 1024;
+const SYNC_MAX = 8 * 1024 * 1024; // biggest file sent through the Apps Script endpoint (one request, base64); bigger files stay on the phone
+let attErr = {}; // attachment id -> 'retry' | 'big' | 'gone' (memory only)
+let attStats = { up: 0, down: 0 };
 const isImg = m => /^image\//i.test(m || '');
 const isPdf = (m, n) => /pdf/i.test(m || '') || /\.pdf$/i.test(n || '');
 const attsOf = t => (t && Array.isArray(t.attachments) ? t.attachments : []);
@@ -118,9 +120,13 @@ const attIds = t => { const ids = attsOf(t).map(a => a && a.id).filter(Boolean);
 /* Old entries only have one receiptId. Give them an attachment for it (nothing is lost, receiptId/receiptFileId stay as they were so Drive sync of that photo keeps working). */
 function migrateTx(t) {
   if (!t || typeof t !== 'object') return;
+  if (!t.receiptId && t.receiptFileId) t.receiptId = 'drv-' + t.receiptFileId; // photo that so far only exists in Drive (added on another phone)
   if (!t.receiptId && !Array.isArray(t.attachments)) return;
   t.attachments = (Array.isArray(t.attachments) ? t.attachments : []).filter(a => a && typeof a.id === 'string' && a.id);
-  if (t.receiptId && !t.attachments.some(a => a.id === t.receiptId)) t.attachments.unshift({ id: t.receiptId, name: 'Receipt photo', mime: 'image/jpeg', size: 0, added: t.updatedAt || '' });
+  if (t.receiptId && !t.attachments.some(a => a.id === t.receiptId)) t.attachments.unshift({ id: t.receiptId, name: 'Receipt photo', mime: 'image/jpeg', size: 0, added: t.updatedAt || '', fileId: t.receiptFileId || '', driveUrl: t.receiptUrl || '' });
+  const pa = t.attachments.find(a => a.id === t.receiptId);
+  if (pa && !pa.fileId && t.receiptFileId) { pa.fileId = t.receiptFileId; pa.driveUrl = pa.driveUrl || t.receiptUrl || ''; }
+  if (pa && pa.fileId && !t.receiptFileId) { t.receiptFileId = pa.fileId; t.receiptUrl = pa.driveUrl || ''; }
 }
 function normalize(d) {
   const b = blank(); if (!d || typeof d !== 'object') return b;
@@ -363,7 +369,7 @@ function txForm(t) {
   const catOpts = CATEGORIES.slice(); if (t && t.category && !catOpts.includes(t.category)) catOpts.push(t.category);
   const secOpts = SECTIONS.slice(); if (t && t.section && !secOpts.includes(t.section)) secOpts.push(t.section);
   const accOpts = acctOpts(); if (t && t.account && !accOpts.includes(t.account)) accOpts.push(t.account);
-  const rc = { items: attsOf(t).map(a => ({ id: a.id, name: a.name || 'Attachment', mime: a.mime || 'image/jpeg', size: a.size || 0, blob: null, url: '', isNew: false, added: a.added || '' })), ocrRun: 0, ocrDone: false };
+  const rc = { items: attsOf(t).map(a => ({ id: a.id, name: a.name || 'Attachment', mime: a.mime || 'image/jpeg', size: a.size || 0, blob: null, url: '', isNew: false, added: a.added || '', fileId: a.fileId || '', driveUrl: a.driveUrl || '' })), ocrRun: 0, ocrDone: false };
   openForm({
     extraHTML: receiptBarHTML(),
     onMount: (el, api) => mountReceipt(el, api, rc, t),
@@ -388,10 +394,10 @@ function txForm(t) {
       const rec = { type: v.type, amount: r2(amt), section: v.section, category: v.category, account: v.account, date: v.date, description: v.description.trim(), notes: v.notes.trim() };
       const items = rc.items, oldIds = t ? attIds(t) : [], keep = new Set(items.map(i => i.id));
       for (const it of items) if (it.isNew && it.blob) await idbPut(it.id, it.blob); // permanent copy inside the app
-      let prim = items.find(i => t && i.id === t.receiptId) || items.find(i => isImg(i.mime) && i.blob);
-      rec.attachments = items.map(i => ({ id: i.id, name: i.name, mime: i.mime, size: i.size, added: i.added }));
-      rec.receiptId = prim ? prim.id : '';
-      if (!(t && prim && prim.id === t.receiptId)) { rec.receiptFileId = ''; rec.receiptUrl = ''; }
+      const curA = attsOf(t);
+      rec.attachments = items.map(i => { const c = curA.find(a => a.id === i.id) || {}; return { id: i.id, name: i.name, mime: i.mime, size: i.size, added: i.added, fileId: c.fileId || i.fileId || '', driveUrl: c.driveUrl || i.driveUrl || '' }; });
+      const prim = (t && rec.attachments.find(a => a.id === t.receiptId)) || rec.attachments.find(a => isImg(a.mime) && (a.fileId || items.find(i => i.id === a.id && i.blob)));
+      Object.assign(rec, { receiptId: prim ? prim.id : '', receiptFileId: prim ? prim.fileId : '', receiptUrl: prim ? prim.driveUrl : '' });
       upsert('tx', t, rec);
       db.prefs.section = v.section; if (v.account) db.prefs.account = v.account; db.prefs.cat[v.type] = v.category;
       if (!save()) return 'Could not save.';
@@ -938,6 +944,7 @@ function idb() {
   return idbP;
 }
 function idbReq(mode, fn) { return idb().then(d => new Promise((res, rej) => { const tx = d.transaction('receipts', mode); const q = fn(tx.objectStore('receipts')); tx.oncomplete = () => res(q && q.result); tx.onerror = () => rej(tx.error); tx.onabort = () => rej(tx.error); })); }
+function idbHas(k) { return k ? idbReq('readonly', s => s.count(k)).then(n => n > 0) : Promise.resolve(false); }
 function idbGet(k) { return k ? idbReq('readonly', s => s.get(k)) : Promise.resolve(undefined); }
 function idbPut(k, v) { return idbReq('readwrite', s => s.put(v, k)); }
 function idbDel(k) { return k ? idbReq('readwrite', s => s.delete(k)) : Promise.resolve(); }
@@ -1068,15 +1075,23 @@ function receiptBarHTML() {
     '<input type="file" id="rcCam" accept="image/*" capture="environment" hidden><input type="file" id="rcGal" accept="image/*" multiple hidden><input type="file" id="rcFile" accept="application/pdf,.pdf,image/*" multiple hidden></div>' +
     '<div id="rcStatus" class="small muted" role="status"></div><div id="rcThumb"></div>';
 }
+function attState(it) {
+  if (!syncOn() || it.isNew) return '';
+  const e = attErr[it.id];
+  if (e === 'big') return 'Over ' + sizeText(SYNC_MAX) + ' - stays on this phone only';
+  if (!it.blob) return e === 'gone' ? 'Missing from Google Drive' : (it.fileId ? 'Waiting to download' : 'Waiting for the other phone to upload');
+  if (!it.fileId) return e === 'retry' ? 'Will retry syncing' : 'Syncing...';
+  return '\u2713 Synced';
+}
 function attListHTML(rc) {
   if (!rc.items.length) return '<p class="small muted attempty">Nothing attached yet. Photos and PDFs are copied into the app, so they stay even if you delete the originals from your gallery.</p>';
   let first = true;
   return '<div class="atts" id="attList">' + rc.items.map(it => {
     const img = isImg(it.mime), nm = esc(it.name || (img ? 'Photo' : 'Document')); let th, vid = '';
-    if (!it.blob) th = '<span class="small muted" style="padding:4px;text-align:center">Not on this phone</span>';
+    if (!it.blob) th = '<span class="small muted" style="padding:4px;text-align:center">' + (syncOn() && it.fileId ? 'Waiting to download' : 'Not on this phone') + '</span>';
     else if (img) { th = '<img ' + (first ? 'id="rcImg" ' : '') + 'alt="' + nm + '" src="' + it.url + '">'; if (first) vid = ' id="rcView"'; first = false; }
     else th = '<span class="pdfic">' + PDF_ICON + 'PDF</span>';
-    return '<div class="att' + (it.blob ? '' : ' miss') + '"><button type="button" class="thumb"' + vid + ' data-attopen="' + esc(it.id) + '" aria-label="Open ' + nm + '">' + th + '</button><div class="attn">' + nm + (it.size ? '<br>' + sizeText(it.size) : '') + '</div>' +
+    return '<div class="att' + (it.blob ? '' : ' miss') + '"><button type="button" class="thumb"' + vid + ' data-attopen="' + esc(it.id) + '" aria-label="Open ' + nm + '">' + th + '</button><div class="attn">' + nm + (it.size ? '<br>' + sizeText(it.size) : '') + (attState(it) ? '<br><span class="attst" data-st="' + esc(it.id) + '">' + esc(attState(it)) + '</span>' : '') + '</div>' +
       '<button type="button" class="attx" data-attrm="' + esc(it.id) + '" aria-label="Remove ' + nm + '">&#10005;</button></div>';
   }).join('') + '</div>';
 }
@@ -1140,7 +1155,7 @@ async function mountReceipt(el, api, rc, t) {
         if (!live()) return;
         const it = { id: uid(), name, mime: pdf ? 'application/pdf' : (blob.type || 'image/jpeg'), size: blob.size, blob, url: URL.createObjectURL(blob), isNew: true, added: nowISO() };
         rc.items.push(it); added++; showAtts();
-        if (pdf && blob.size > MAX_PDF_WARN) warn += ' "' + name + '" is ' + sizeText(blob.size) + ' - attached, but big PDFs use a lot of phone storage.';
+        if (blob.size > SYNC_MAX) warn += ' "' + name + '" is ' + sizeText(blob.size) + ' - attached, but files over ' + sizeText(SYNC_MAX) + ' are not synced to your other phones.';
         if (!pdf && !ocrItem) ocrItem = it;
       } catch (err) { warn += ' Could not add "' + (nm || 'file') + '" (' + (err && err.message || err) + ').'; }
     }
@@ -1150,26 +1165,25 @@ async function mountReceipt(el, api, rc, t) {
     status((added ? 'Added ' + added + ' file' + (added === 1 ? '' : 's') + '. Tap Save to keep ' + (added === 1 ? 'it' : 'them') + ' with this entry.' : '') + warn);
   };
   ['rcCam', 'rcGal', 'rcFile'].forEach(id => $('#' + id, el).addEventListener('change', ev => { const fs = Array.from(ev.target.files || []); ev.target.value = ''; if (fs.length) addFiles(fs); }));
+  modal.attRefresh = async () => {
+    if (!live() || !t) return;
+    const cur = db.tx.find(x => x.id === t.id); if (!cur) return;
+    for (const it of rc.items.slice()) {
+      if (it.isNew) continue;
+      const a = attsOf(cur).find(x => x.id === it.id); if (a) { it.fileId = a.fileId || ''; it.driveUrl = a.driveUrl || ''; }
+      if (!it.blob) { const b = await idbGet(it.id).catch(() => null); if (!live()) return; if (b && rc.items.includes(it)) setBlob(it, b); }
+    }
+    if (live()) showAtts();
+  };
   if (t) {
     for (const it of rc.items.slice()) {
       if (it.blob) continue;
       const b = await idbGet(it.id).catch(() => null);
       if (!live()) return; if (b && rc.items.includes(it)) setBlob(it, b);
     }
-    const prim = t.receiptId && rc.items.find(i => i.id === t.receiptId);
-    if (t.receiptFileId && syncOn() && ((prim && !prim.blob) || !t.receiptId)) {
-      status('Downloading receipt photo...');
-      const b = await fetchReceipt(t).catch(() => null);
-      if (!live()) return;
-      if (b) {
-        let it = rc.items.find(i => i.id === t.receiptId);
-        if (it) setBlob(it, b); else { const a = attsOf(t).find(x => x.id === t.receiptId) || { id: t.receiptId, name: 'Receipt photo' }; it = { id: a.id, name: a.name || 'Receipt photo', mime: b.type || 'image/jpeg', size: b.size, blob: null, url: '', isNew: false, added: a.added || '' }; setBlob(it, b); rc.items.unshift(it); }
-      }
-    }
     if (!live()) return;
     showAtts();
-    const miss = rc.items.some(i => !i.blob);
-    status(miss ? (t.receiptUrl ? 'Some files are not on this phone (a receipt photo is in Google Drive - open sync to download it).' : 'Some files are not on this phone: photos and PDFs only sync to other phones for the first photo of an entry.') : '');
+    if (rc.items.some(i => !i.blob) && syncOn()) { status('Some files are still on their way from Google Drive.'); scheduleSync(100); }
   }
 }
 let viewerEl = null;
@@ -1183,7 +1197,7 @@ function closeViewer() { if (viewerEl) { viewerEl.remove(); viewerEl = null; } }
 /* ---------- Google sync ---------- */
 let syncing = false, syncAgain = false, syncTimer = null, syncState = '';
 function syncOn() { return !!(db.sync && db.sync.connected && db.sync.url && db.sync.key); }
-function pendingCount() { return Object.values(db.sync.dirty || {}).reduce((a, o) => a + Object.keys(o).length, 0) + db.tx.filter(t => t.receiptId && !t.receiptFileId).length; }
+function pendingCount() { return Object.values(db.sync.dirty || {}).reduce((a, o) => a + Object.keys(o).length, 0) + attStats.up + attStats.down; }
 function scheduleSync(ms) { if (!syncOn()) return; clearTimeout(syncTimer); syncTimer = setTimeout(syncNow, ms == null ? 1200 : ms); }
 async function api(body, timeoutMs) {
   const ctl = new AbortController(), tm = setTimeout(() => ctl.abort(), timeoutMs || 45000);
@@ -1199,14 +1213,6 @@ async function api(body, timeoutMs) {
     throw e;
   } finally { clearTimeout(tm); }
 }
-async function fetchReceipt(t) {
-  const j = await api({ action: 'getReceipt', fileId: t.receiptFileId }, 60000);
-  const blob = b64ToBlob(j.data, j.mime);
-  if (!t.receiptId) t.receiptId = uid();
-  await idbPut(t.receiptId, blob);
-  migrateTx(t); const at = attsOf(t).find(a => a.id === t.receiptId); if (at) { at.mime = blob.type || at.mime; at.size = blob.size; }
-  persist(); return blob;
-}
 function applyRemote(coll, r) {
   if (!r || typeof r.id !== 'string' || typeof r.updatedAt !== 'string') return false;
   const live = db[coll].find(x => x.id === r.id), tomb = (db.tomb[coll] || {})[r.id];
@@ -1218,6 +1224,7 @@ function applyRemote(coll, r) {
     (db.tomb[coll] = db.tomb[coll] || {})[r.id] = { updatedAt: r.updatedAt, receiptFileId: r.receiptFileId || '' };
   } else {
     const rec = Object.assign({}, r); delete rec.deleted;
+    const oldAtts = live ? attsOf(live).slice() : [];
     if (live) {
       if (coll === 'tx' && live.receiptId && rec.receiptFileId && rec.receiptFileId === live.receiptFileId) { // keep local photo link
         const rid = rec.receiptId; rec.receiptId = live.receiptId;
@@ -1225,26 +1232,52 @@ function applyRemote(coll, r) {
       }
       Object.keys(live).forEach(k => { delete live[k]; }); Object.assign(live, rec);
     } else db[coll].push(rec);
-    if (coll === 'tx') migrateTx(live || rec);
+    if (coll === 'tx') {
+      migrateTx(live || rec);
+      const keepIds = new Set(attIds(live || rec)); // removed on another phone: drop our copy (only files that were already in Drive)
+      oldAtts.filter(a => a.fileId && !keepIds.has(a.id)).forEach(a => idbDel(a.id).catch(() => {}));
+    }
     if (db.tomb[coll]) delete db.tomb[coll][r.id];
   }
   return true;
 }
-async function uploadReceipts() {
-  for (const t of db.tx.filter(x => x.receiptId && !x.receiptFileId)) {
-    const blob = await idbGet(t.receiptId).catch(() => null); if (!blob) continue;
-    const j = await api({ action: 'putReceipt', id: t.receiptId, mime: blob.type || 'image/jpeg', data: await blobToB64(blob) }, 90000);
-    const cur = db.tx.find(x => x.id === t.id);
-    if (cur && cur.receiptId === t.receiptId) { cur.receiptFileId = j.fileId; cur.receiptUrl = j.url; touch('tx', cur); persist(); }
+const isNet = e => /offline|could not reach|timed out/.test(String(e && e.message || e));
+/* Every attachment goes to the Drive folder through the existing putReceipt call (one request per file, safe up to SYNC_MAX). The Drive file id is stored on the attachment, so it travels in the synced record. */
+async function uploadAttachments() {
+  let stop = false, left = 0;
+  for (const t of db.tx.slice()) {
+    for (const a of attsOf(t).slice()) {
+      if (a.fileId) continue;
+      const blob = await idbGet(a.id).catch(() => null); if (!blob) continue;
+      if (blob.size > SYNC_MAX) { attErr[a.id] = 'big'; continue; }
+      if (stop) { left++; continue; }
+      try {
+        const j = await api({ action: 'putReceipt', id: a.id, mime: blob.type || a.mime || 'application/octet-stream', data: await blobToB64(blob) }, 60000 + Math.round(blob.size / 40));
+        delete attErr[a.id];
+        const cur = db.tx.find(x => x.id === t.id), ca = cur && attsOf(cur).find(x => x.id === a.id);
+        if (ca) { ca.fileId = j.fileId; ca.driveUrl = j.url || ''; if (cur.receiptId === ca.id) { cur.receiptFileId = j.fileId; cur.receiptUrl = j.url || ''; } touch('tx', cur); persist(); }
+      } catch (e) { attErr[a.id] = 'retry'; left++; if (isNet(e)) stop = true; }
+    }
   }
+  attStats.up = left;
 }
-async function downloadReceipts() {
-  let n = 0;
-  for (const t of db.tx.filter(x => x.receiptFileId)) {
-    if (n >= 10) break;
-    if (t.receiptId && await idbGet(t.receiptId).catch(() => null)) continue;
-    try { await fetchReceipt(t); n++; } catch (e) { /* try again next sync */ }
+/* Files other phones uploaded: download any attachment we do not have yet (a few per sync; failures are retried next sync). */
+async function downloadAttachments() {
+  let n = 0, left = 0, stop = false;
+  for (const t of db.tx.slice()) {
+    for (const a of attsOf(t).slice()) {
+      if (!a.fileId || attErr[a.id] === 'gone' || await idbHas(a.id).catch(() => false)) continue;
+      if (n >= 10 || stop) { left++; continue; }
+      try {
+        const j = await api({ action: 'getReceipt', fileId: a.fileId }, 120000);
+        const blob = b64ToBlob(j.data, j.mime || a.mime); await idbPut(a.id, blob); delete attErr[a.id]; n++;
+        const ca = attsOf(db.tx.find(x => x.id === t.id)).find(x => x.id === a.id); if (ca) { ca.size = ca.size || blob.size; if (blob.type) ca.mime = blob.type; persist(); }
+      } catch (e) {
+        if (/receipt not found|bad file id/.test(String(e && e.message))) attErr[a.id] = 'gone'; else { attErr[a.id] = 'retry'; left++; if (isNet(e)) stop = true; }
+      }
+    }
   }
+  attStats.down = left; return n;
 }
 async function syncNow() {
   if (!syncOn()) { updatePill(); return; }
@@ -1252,7 +1285,7 @@ async function syncNow() {
   if (!navigator.onLine) { syncState = 'offline'; updatePill(); return; }
   syncing = true; syncState = 'syncing'; updatePill();
   try {
-    await uploadReceipts();
+    await uploadAttachments();
     const changes = {}, sent = {};
     COLLS.forEach(k => {
       const ids = Object.keys(db.sync.dirty[k] || {}); if (!ids.length) return;
@@ -1275,11 +1308,12 @@ async function syncNow() {
     db.sync.since = res.rev; db.sync.lastOk = nowISO(); db.sync.lastErr = ''; syncState = 'ok';
     persist();
     if (applied) refreshView();
-    await downloadReceipts();
+    const got = await downloadAttachments(); if (got) { refreshView(); if (attStats.down > 0) syncAgain = true; }
   } catch (e) {
     db.sync.lastErr = String(e && e.message || e); syncState = navigator.onLine ? 'error' : 'offline'; persist();
   } finally {
     syncing = false; updatePill(); if (ui.route === 'settings' && !isTyping()) render();
+    if (modal && modal.attRefresh) modal.attRefresh().catch(() => {});
     if (syncAgain) { syncAgain = false; scheduleSync(300); }
   }
 }
@@ -1325,7 +1359,7 @@ function settingsHTML() {
     '<div id="sMsg"></div><button class="btn ' + (on ? '' : 'primary ') + 'block" data-act="sconnect">' + (on ? 'Save and reconnect' : 'Connect and sync') + '</button>' +
     (on ? '<button class="btn danger block" data-act="sdisc">Stop syncing on this phone</button>' : '') + '</div>' +
     ratesCardHTML() +
-    '<div class="card"><h2>Photos &amp; documents</h2><div class="kv"><span>Files attached to entries</span><b id="attCount">' + db.tx.reduce((a, t) => a + attsOf(t).length, 0) + '</b></div><div class="kv"><span>Entries with a receipt photo</span><b>' + nRc + '</b></div><div class="small muted">Photos and PDFs are copied into the app, so deleting the original from your gallery does not remove them. They are included in Backup. When sync is on, the first photo of each entry is also uploaded to the "Pere Finance Receipts" folder in Google Drive; PDFs and extra photos stay on the phone where you added them.</div></div>';
+    '<div class="card"><h2>Photos &amp; documents</h2><div class="kv"><span>Files attached to entries</span><b id="attCount">' + db.tx.reduce((a, t) => a + attsOf(t).length, 0) + '</b></div><div class="kv"><span>Entries with a receipt photo</span><b>' + nRc + '</b></div>' + (on ? '<div class="kv"><span>Waiting to upload to Google Drive</span><b id="attUp">' + attStats.up + '</b></div><div class="kv"><span>Waiting to download from Google Drive</span><b id="attDown">' + attStats.down + '</b></div>' : '') + '<div class="small muted">Photos and PDFs are copied into the app, so deleting the original from your gallery does not remove them. They are included in Backup. When sync is on, every photo and PDF is uploaded to the "Pere Finance Receipts" folder in your Google Drive and downloaded by your other phones automatically. Files over ' + sizeText(SYNC_MAX) + ' are too big to sync and stay on the phone where you added them. Removing a file from an entry removes it from your other phones too; the copy in Drive is kept.</div></div>';
 }
 function b64urlDecode(s) {
   s = String(s || '').replace(/-/g, '+').replace(/_/g, '/');

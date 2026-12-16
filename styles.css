@@ -202,3 +202,4 @@ input:focus,select:focus,textarea:focus{outline:2px solid var(--accent);border-c
 .sum.stack{flex-direction:column;gap:8px}
 .sum.stack .card{display:flex;flex-direction:row-reverse;justify-content:space-between;align-items:baseline;gap:12px;text-align:left;padding:10px 14px}
 .sum.stack .card b{white-space:normal;overflow-wrap:anywhere;text-align:right;font-size:16px}
+.att .attst{color:var(--muted);font-size:11px}
