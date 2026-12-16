@@ -109,12 +109,25 @@ function blank() {
   return { v: 1, tx: [], accounts: [], insurance: [], subs: [], assets: [], maint: [], gc: [], prefs: { section: 'Grasscut', account: '', cat: { Income: 'Sales/Job income', Expense: 'Other' } }, lastBackup: null, tomb: {}, sync: blankSync() };
 }
 function blankSync() { return { url: '', key: '', connected: false, since: 0, dirty: {}, lastOk: null, lastErr: '' }; }
+/* ---------- attachments: each entry holds a list of photos/PDFs. The bytes live in IndexedDB (database "pere-finance"), keyed by attachment id. ---------- */
+const MAX_PDF_WARN = 10 * 1024 * 1024;
+const isImg = m => /^image\//i.test(m || '');
+const isPdf = (m, n) => /pdf/i.test(m || '') || /\.pdf$/i.test(n || '');
+const attsOf = t => (t && Array.isArray(t.attachments) ? t.attachments : []);
+const attIds = t => { const ids = attsOf(t).map(a => a && a.id).filter(Boolean); if (t && t.receiptId && !ids.includes(t.receiptId)) ids.push(t.receiptId); return ids; };
+/* Old entries only have one receiptId. Give them an attachment for it (nothing is lost, receiptId/receiptFileId stay as they were so Drive sync of that photo keeps working). */
+function migrateTx(t) {
+  if (!t || typeof t !== 'object') return;
+  if (!t.receiptId && !Array.isArray(t.attachments)) return;
+  t.attachments = (Array.isArray(t.attachments) ? t.attachments : []).filter(a => a && typeof a.id === 'string' && a.id);
+  if (t.receiptId && !t.attachments.some(a => a.id === t.receiptId)) t.attachments.unshift({ id: t.receiptId, name: 'Receipt photo', mime: 'image/jpeg', size: 0, added: t.updatedAt || '' });
+}
 function normalize(d) {
   const b = blank(); if (!d || typeof d !== 'object') return b;
   ['tx', 'accounts', 'insurance', 'subs', 'assets', 'maint', 'gc'].forEach(k => {
     b[k] = (Array.isArray(d[k]) ? d[k] : []).filter(x => x && typeof x === 'object').map(x => Object.assign({}, x, { id: x.id || uid() }));
   });
-  b.tx.forEach(t => { t.amount = num(+t.amount); });
+  b.tx.forEach(t => { t.amount = num(+t.amount); migrateTx(t); });
   if (d.prefs && typeof d.prefs === 'object') { b.prefs = Object.assign(b.prefs, d.prefs); b.prefs.cat = Object.assign({ Income: 'Sales/Job income', Expense: 'Other' }, d.prefs.cat || {}); }
   b.lastBackup = d.lastBackup || null;
   if (d.tomb && typeof d.tomb === 'object') b.tomb = d.tomb;
@@ -143,7 +156,7 @@ function removeRec(coll, id) {
   db[coll] = db[coll].filter(x => x.id !== id);
   (db.tomb[coll] = db.tomb[coll] || {})[id] = { updatedAt: nowISO(), receiptFileId: r && r.receiptFileId || '' };
   markDirty(coll, id);
-  if (r && r.receiptId) idbDel(r.receiptId).catch(() => {});
+  if (r) attIds(r).forEach(id => idbDel(id).catch(() => {}));
 }
 /* Records from before sync existed have no updatedAt. Give them the oldest possible time, so when they are
    re-sent (e.g. opening the setup link again) a newer copy already in Google is never overwritten by an old one. */
@@ -151,29 +164,60 @@ const OLDEST = '1970-01-01T00:00:00.000Z';
 function markAllDirty() { COLLS.forEach(k => { db[k].forEach(r => { if (!r.updatedAt) r.updatedAt = OLDEST; markDirty(k, r.id); }); Object.keys(db.tomb[k] || {}).forEach(id => markDirty(k, id)); }); }
 try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); } catch (e) { /* ignore */ }
 
+/* ---------- themes (saved per device in localStorage, never synced) ---------- */
+const THEME_KEY = 'budtracker-theme-v1';
+const THEMES = [
+  { id: 'green', name: 'Green', tc: '#15803d', sw: ['#f3f5f3', '#ffffff', '#15803d'] },
+  { id: 'ocean', name: 'Ocean', tc: '#1d4ed8', sw: ['#eef4fb', '#ffffff', '#1d4ed8'] },
+  { id: 'violet', name: 'Violet', tc: '#6d28d9', sw: ['#f5f1fb', '#ffffff', '#6d28d9'] },
+  { id: 'rose', name: 'Rose', tc: '#be185d', sw: ['#fdf1f4', '#ffffff', '#be185d'] },
+  { id: 'sunset', name: 'Sunset', tc: '#c2410c', sw: ['#fff4ea', '#ffffff', '#c2410c'] },
+  { id: 'midnight', name: 'Midnight', tc: '#0b1220', sw: ['#0b1220', '#141d30', '#60a5fa'] },
+  { id: 'graphite', name: 'Graphite', tc: '#121212', sw: ['#121212', '#1e1e1e', '#f59e0b'] }
+];
+function getTheme() { try { const t = localStorage.getItem(THEME_KEY); if (THEMES.some(x => x.id === t)) return t; } catch (e) { /* default */ } return 'green'; }
+function applyTheme(id) {
+  const th = THEMES.find(x => x.id === id) || THEMES[0];
+  document.documentElement.setAttribute('data-theme', th.id);
+  const m = document.querySelector('meta[name="theme-color"]'); if (m) m.setAttribute('content', th.tc);
+}
+function setTheme(id) { try { localStorage.setItem(THEME_KEY, id); } catch (e) { /* ignore */ } applyTheme(id); render(); }
+applyTheme(getTheme());
+function themeCardHTML() {
+  const cur = getTheme();
+  return '<div class="card" id="themeCard"><h2>Theme</h2><div class="themes" role="radiogroup" aria-label="Theme">' + THEMES.map(th => '<button type="button" class="theme' + (th.id === cur ? ' on' : '') + '" role="radio" aria-checked="' + (th.id === cur) + '" data-act="theme" data-v="' + th.id + '" aria-label="' + esc(th.name) + ' theme"><span class="sw" style="background:' + th.sw[0] + '"><b style="background:' + th.sw[2] + '"></b><i style="background:' + th.sw[1] + '"></i></span><span class="tn">' + esc(th.name) + (th.id === cur ? ' \u2713' : '') + '</span></button>').join('') +
+    '</div><div class="small muted" style="margin-top:8px">Tap a colour to change the whole app. Saved on this phone only. Green follows your phone\'s light or dark setting.</div></div>';
+}
+
 /* ---------- ui state ---------- */
 const now0 = new Date();
 const ui = {
   route: 'home',
   period: { mode: 'month', y: now0.getFullYear(), m: now0.getMonth() + 1 },
+  txp: { mode: 'all', y: now0.getFullYear(), m: now0.getMonth() + 1 },
   txf: { section: '', type: '', q: '', limit: 100 },
   maintAsset: ''
 };
-const ROUTES = ['home', 'tx', 'accounts', 'more', 'insurance', 'subs', 'assets', 'maint', 'gc', 'backup', 'settings'];
-const TITLES = { home: 'BudTracker', tx: 'Transactions', accounts: 'Accounts', more: 'More', insurance: 'Insurance', subs: 'Subscriptions', assets: 'Assets', maint: 'Maintenance', gc: 'Grasscut Log', backup: 'Backup & Export', settings: 'Sync & settings' };
+const ROUTES = ['home', 'tx', 'summary', 'accounts', 'more', 'insurance', 'subs', 'assets', 'maint', 'gc', 'backup', 'settings'];
+const TITLES = { home: 'BudTracker', tx: 'Transactions', summary: 'Summary', accounts: 'Accounts', more: 'More', insurance: 'Insurance', subs: 'Subscriptions', assets: 'Assets', maint: 'Maintenance', gc: 'Grasscut Log', backup: 'Backup & Export', settings: 'Sync & settings' };
 const SUBROUTES = ['insurance', 'subs', 'assets', 'maint', 'gc', 'backup', 'settings'];
 
-function inPeriod(d) {
-  if (!d) return false; const p = ui.period;
+function inPeriod(d, p) {
+  if (!d) return false; p = p || ui.period;
   if (p.mode === 'all') return true;
   if (p.mode === 'year') return d.slice(0, 4) === String(p.y);
   return d.slice(0, 7) === p.y + '-' + pad(p.m);
 }
-function periodLabel() { const p = ui.period; return p.mode === 'all' ? 'All time' : p.mode === 'year' ? String(p.y) : MONTHS[p.m - 1] + ' ' + p.y; }
-function shiftPeriod(dir) {
-  const p = ui.period;
+function periodLabel(p) { p = p || ui.period; return p.mode === 'all' ? 'All time' : p.mode === 'year' ? String(p.y) : MONTHS[p.m - 1] + ' ' + p.y; }
+function shiftPeriod(dir, p) {
+  p = p || ui.period;
   if (p.mode === 'year') p.y += dir;
   else if (p.mode === 'month') { p.m += dir; if (p.m < 1) { p.m = 12; p.y--; } if (p.m > 12) { p.m = 1; p.y++; } }
+}
+function periodCardHTML(p, scope) {
+  const sc = scope ? ' data-scope="' + scope + '"' : '', off = p.mode === 'all' ? ' disabled style="opacity:.3"' : '';
+  return '<div class="card"><div class="seg" role="tablist">' + ['month', 'year', 'all'].map(m => '<button data-act="pmode"' + sc + ' data-v="' + m + '" class="' + (p.mode === m ? 'on' : '') + '">' + { month: 'Month', year: 'Year', all: 'All' }[m] + '</button>').join('') + '</div>' +
+    '<div class="period"><button class="iconbtn" data-act="pprev"' + sc + ' aria-label="Previous"' + off + '>&#8249;</button><div class="lbl" id="plabel">' + esc(periodLabel(p)) + '</div><button class="iconbtn" data-act="pnext"' + sc + ' aria-label="Next"' + off + '>&#8250;</button></div></div>';
 }
 
 /* ---------- calculations ---------- */
@@ -221,7 +265,7 @@ function confirmBox(msg, okLabel) {
   return new Promise(res => {
     closeConfirm(false);
     const el = document.createElement('div'); el.className = 'confirm'; el.id = 'confirmBox';
-    el.innerHTML = '<div class="box" role="alertdialog" aria-modal="true"><p>' + esc(msg) + '</p><div class="btns"><button class="btn" data-c="0">Cancel</button><button class="btn primary" data-c="1" style="background:var(--neg);color:#fff">' + esc(okLabel || 'Delete') + '</button></div></div>';
+    el.innerHTML = '<div class="box" role="alertdialog" aria-modal="true"><p>' + esc(msg) + '</p><div class="btns"><button class="btn" data-c="0">Cancel</button><button class="btn primary" data-c="1" style="background:var(--neg);color:var(--neg-ink)">' + esc(okLabel || 'Delete') + '</button></div></div>';
     el.addEventListener('click', e => { const b = e.target.closest('[data-c]'); if (b) closeConfirm(b.dataset.c === '1'); else if (e.target === el) closeConfirm(false); });
     document.body.appendChild(el); confirmEl = el; confirmResolve = res;
   });
@@ -319,11 +363,11 @@ function txForm(t) {
   const catOpts = CATEGORIES.slice(); if (t && t.category && !catOpts.includes(t.category)) catOpts.push(t.category);
   const secOpts = SECTIONS.slice(); if (t && t.section && !secOpts.includes(t.section)) secOpts.push(t.section);
   const accOpts = acctOpts(); if (t && t.account && !accOpts.includes(t.account)) accOpts.push(t.account);
-  const rc = { id: t && t.receiptId || '', blob: null, removed: false, url: '', ocrRun: 0 };
+  const rc = { items: attsOf(t).map(a => ({ id: a.id, name: a.name || 'Attachment', mime: a.mime || 'image/jpeg', size: a.size || 0, blob: null, url: '', isNew: false, added: a.added || '' })), ocrRun: 0, ocrDone: false };
   openForm({
     extraHTML: receiptBarHTML(),
     onMount: (el, api) => mountReceipt(el, api, rc, t),
-    onClose: () => { if (rc.url) URL.revokeObjectURL(rc.url); rc.ocrRun++; },
+    onClose: () => { rc.items.forEach(it => { if (it.url) URL.revokeObjectURL(it.url); }); rc.ocrRun++; },
     title: isNew ? 'Add income or expense' : 'Edit transaction', focus: isNew ? 'amount' : null, deleteMsg: 'Delete this transaction? This cannot be undone.',
     values: vals,
     fields: [
@@ -342,17 +386,16 @@ function txForm(t) {
       if (!isFinite(amt) || amt <= 0) return 'Enter an amount greater than 0.';
       if (!/^\d{4}-\d{2}-\d{2}$/.test(v.date)) return 'Pick a date.';
       const rec = { type: v.type, amount: r2(amt), section: v.section, category: v.category, account: v.account, date: v.date, description: v.description.trim(), notes: v.notes.trim() };
-      if (rc.blob) {
-        const nid = uid(); await idbPut(nid, rc.blob);
-        if (t && t.receiptId) idbDel(t.receiptId).catch(() => {});
-        Object.assign(rec, { receiptId: nid, receiptFileId: '', receiptUrl: '' });
-      } else if (rc.removed) {
-        if (t && t.receiptId) idbDel(t.receiptId).catch(() => {});
-        Object.assign(rec, { receiptId: '', receiptFileId: '', receiptUrl: '' });
-      }
+      const items = rc.items, oldIds = t ? attIds(t) : [], keep = new Set(items.map(i => i.id));
+      for (const it of items) if (it.isNew && it.blob) await idbPut(it.id, it.blob); // permanent copy inside the app
+      let prim = items.find(i => t && i.id === t.receiptId) || items.find(i => isImg(i.mime) && i.blob);
+      rec.attachments = items.map(i => ({ id: i.id, name: i.name, mime: i.mime, size: i.size, added: i.added }));
+      rec.receiptId = prim ? prim.id : '';
+      if (!(t && prim && prim.id === t.receiptId)) { rec.receiptFileId = ''; rec.receiptUrl = ''; }
       upsert('tx', t, rec);
       db.prefs.section = v.section; if (v.account) db.prefs.account = v.account; db.prefs.cat[v.type] = v.category;
       if (!save()) return 'Could not save.';
+      oldIds.filter(id => !keep.has(id)).forEach(id => idbDel(id).catch(() => {}));
       toast(t ? 'Saved changes' : (v.type === 'Income' ? 'Income added: ' : 'Expense added: ') + money(rec.amount, false, curOfName(rec.account)));
     },
     onDelete: t ? () => { removeRec('tx', t.id); save(); toast('Transaction deleted'); } : null
@@ -530,16 +573,16 @@ const ICONS = {
   home: '<svg viewBox="0 0 24 24"><path d="M3 11l9-8 9 8"/><path d="M5 10v10h14V10"/></svg>',
   tx: '<svg viewBox="0 0 24 24"><path d="M8 6h13M8 12h13M8 18h13"/><path d="M3 6h.01M3 12h.01M3 18h.01"/></svg>',
   accounts: '<svg viewBox="0 0 24 24"><rect x="2" y="6" width="20" height="14" rx="3"/><path d="M2 10h20"/><path d="M16 15h2"/></svg>',
+  summary: '<svg viewBox="0 0 24 24"><path d="M5 20v-8M12 20V5M19 20v-5"/></svg>',
   more: '<svg viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/></svg>'
 };
 function emptyHTML(msg, btn, act) { return '<div class="empty">' + esc(msg) + (btn ? '<br><button class="btn primary" data-act="' + act + '">' + esc(btn) + '</button>' : '') + '</div>'; }
-function summaryCards(items) { return '<div class="sum">' + items.map(i => '<div class="card"><b class="num ' + (i.tone || '') + '">' + i.v + '</b><span>' + esc(i.l) + '</span></div>').join('') + '</div>'; }
+function summaryCards(items) { return '<div class="sum' + (items.some(i => String(i.v).length > 14) ? ' stack' : '') + '">' + items.map(i => '<div class="card"><b class="num ' + (i.tone || '') + '">' + i.v + '</b><span>' + esc(i.l) + '</span></div>').join('') + '</div>'; }
 
 function homeHTML() {
   const p = ui.period, st = sectionTotals(inPeriod), acc = accountStats(), ins = insTotals(), sub = subTotals();
   const assetsVal = r2(sum(db.assets, a => a.value)), gc = gcTotals(inPeriod);
-  let h = '<div class="card"><div class="seg" role="tablist">' + ['month', 'year', 'all'].map(m => '<button data-act="pmode" data-v="' + m + '" class="' + (p.mode === m ? 'on' : '') + '">' + { month: 'Month', year: 'Year', all: 'All' }[m] + '</button>').join('') + '</div>' +
-    '<div class="period"><button class="iconbtn" data-act="pprev" aria-label="Previous"' + (p.mode === 'all' ? ' disabled style="opacity:.3"' : '') + '>&#8249;</button><div class="lbl" id="plabel">' + esc(periodLabel()) + '</div><button class="iconbtn" data-act="pnext" aria-label="Next"' + (p.mode === 'all' ? ' disabled style="opacity:.3"' : '') + '>&#8250;</button></div></div>';
+  let h = periodCardHTML(p);
   h += '<div class="card hero"><div class="muted small">Net - all sections</div><div class="big num ' + tone(st.total.net) + '" id="heroNet">' + ap() + money(st.total.net) + '</div>' +
     '<div class="two"><div><span class="muted small">Income</span><b class="num pos">' + money(st.total.inc) + '</b></div><div><span class="muted small">Expenses</span><b class="num neg">' + money(st.total.exp) + '</b></div></div></div>';
   if (!db.tx.length) h += '<div class="card">' + emptyHTML('Nothing recorded yet. Tap + Add to enter what you received or spent.', '+ Add first entry', 'add') + '</div>';
@@ -554,29 +597,61 @@ function homeHTML() {
   h += '<a class="card" href="#/gc" style="display:block"><h2>Grasscut - ' + esc(periodLabel()) + '</h2><div class="kv"><span>Kilometres</span><b class="num" id="gcKm">' + fmtNum(gc.km, 1) + ' km</b></div><div class="kv"><span>Fuel</span><b class="num" id="gcL">' + fmtNum(gc.litres || 0, 1) + ' L</b></div><div class="kv"><span>Fuel cost</span><b class="num" id="gcFuel">' + money(gc.fuel) + '</b></div></a>';
   return h;
 }
+function attBadge(t) {
+  const a = attsOf(t);
+  if (!a.length) return (t.receiptId || t.receiptFileId) ? ' &middot; <span title="Receipt photo">&#129534; receipt</span>' : '';
+  return a.length === 1 && isImg(a[0].mime) ? ' &middot; <span title="Receipt photo">&#129534; receipt</span>' : ' &middot; <span title="Photos and documents attached">&#128206; ' + a.length + ' files</span>';
+}
 function txRowHTML(t) {
   const inc = t.type === 'Income';
-  return '<button class="row" data-act="edittx" data-id="' + t.id + '"><div class="l"><div class="t">' + esc(t.description || t.category || '(no description)') + '</div><div class="s">' + esc(fmtDate(t.date)) + ' &middot; ' + esc(t.section) + (t.description && t.category ? ' &middot; ' + esc(t.category) : '') + (t.account ? ' &middot; ' + esc(t.account) : '') + (t.receiptId || t.receiptFileId ? ' &middot; <span title="Receipt photo">&#129534; receipt</span>' : '') + '</div></div><div class="r num ' + (inc ? 'pos' : 'neg') + '">' + (inc ? '+' : '-') + money(t.amount, false, curOfName(t.account)).replace('-', '') + '</div></button>';
+  return '<button class="row" data-act="edittx" data-id="' + t.id + '"><div class="l"><div class="t">' + esc(t.description || t.category || '(no description)') + '</div><div class="s">' + esc(fmtDate(t.date)) + ' &middot; ' + esc(t.section) + (t.description && t.category ? ' &middot; ' + esc(t.category) : '') + (t.account ? ' &middot; ' + esc(t.account) : '') + attBadge(t) + '</div></div><div class="r num ' + (inc ? 'pos' : 'neg') + '">' + (inc ? '+' : '-') + money(t.amount, false, curOfName(t.account)).replace('-', '') + '</div></button>';
 }
-function filteredTx() {
+function txBase() {
   const f = ui.txf, q = f.q.trim().toLowerCase();
-  return db.tx.filter(t => (!f.section || t.section === f.section) && (!f.type || t.type === f.type) &&
-    (!q || [t.description, t.category, t.account, t.notes, t.section].some(x => String(x || '').toLowerCase().includes(q)))).sort(byDateDesc);
+  return db.tx.filter(t => (!f.section || t.section === f.section) && inPeriod(t.date, ui.txp) &&
+    (!q || [t.description, t.category, t.account, t.notes, t.section].some(x => String(x || '').toLowerCase().includes(q))));
 }
+function filteredTx() { const f = ui.txf; return txBase().filter(t => !f.type || t.type === f.type).sort(byDateDesc); }
 function txListHTML() {
-  const list = filteredTx(), inc = r2(sum(list.filter(t => t.type === 'Income'), txNZD)), exp = r2(sum(list.filter(t => t.type === 'Expense'), txNZD));
   if (!db.tx.length) return '<div class="card">' + emptyHTML('No transactions yet.', '+ Add first entry', 'add') + '</div>';
-  if (!list.length) return '<div class="card"><div class="empty">No transactions match these filters.</div></div>';
-  const shown = list.slice(0, ui.txf.limit);
-  const mixed = list.some(t => curOfName(t.account) !== 'NZD');
-  return summaryCards([{ l: 'Income', v: ap() + money(inc), tone: 'pos' }, { l: 'Expenses', v: ap() + money(exp), tone: 'neg' }, { l: 'Net (' + list.length + ')', v: ap() + money(inc - exp), tone: tone(inc - exp) }]) +
-    (mixed ? '<p class="small muted fxnote" style="margin:-4px 0 10px">Totals above are in NZ$. Amounts from other-currency accounts are converted.</p>' : '') + '<div class="card">' + shown.map(txRowHTML).join('') + '</div>' + (list.length > shown.length ? '<button class="btn block" data-act="moretx">Show more (' + (list.length - shown.length) + ' older)</button>' : '');
+  const f = ui.txf, base = txBase(), inc = r2(sum(base.filter(t => t.type === 'Income'), txNZD)), exp = r2(sum(base.filter(t => t.type === 'Expense'), txNZD)), net = r2(inc - exp);
+  const tabs = '<div class="seg tabs" id="txTabs" role="tablist" aria-label="Show">' + [['', 'All', net, tone(net)], ['Income', 'Income', inc, 'pos'], ['Expense', 'Expenses', exp, 'neg']].map(x =>
+    '<button type="button" role="tab" id="tab' + (x[0] || 'All') + '" aria-selected="' + (f.type === x[0]) + '" data-act="ttab" data-v="' + x[0] + '" data-tone="' + x[0] + '" class="' + (f.type === x[0] ? 'on' : '') + '"><span class="tl">' + x[1] + '</span><span class="tv num ' + x[3] + '">' + ap() + money(x[2]) + '</span></button>').join('') + '</div>';
+  const list = filteredTx(), mixed = list.some(t => curOfName(t.account) !== 'NZD');
+  const kind = f.type === 'Income' ? 'income ' : f.type === 'Expense' ? 'expense ' : '';
+  const count = '<p class="small muted countline" id="txCount">' + list.length + ' ' + kind + (list.length === 1 ? 'entry' : 'entries') + ' &middot; ' + esc(periodLabel(ui.txp)) + (mixed ? ' &middot; totals in NZ$ (other-currency accounts converted)' : '') + '</p>';
+  if (!list.length) return tabs + count + '<div class="card"><div class="empty">No ' + (f.type === 'Income' ? 'income' : f.type === 'Expense' ? 'expenses' : 'transactions') + ' match these filters.</div></div>';
+  const shown = list.slice(0, f.limit);
+  return tabs + count + '<div class="card">' + shown.map(txRowHTML).join('') + '</div>' + (list.length > shown.length ? '<button class="btn block" data-act="moretx">Show more (' + (list.length - shown.length) + ' older)</button>' : '');
 }
 function txHTML() {
   const f = ui.txf;
   return '<div class="filters"><select id="fSec" aria-label="Section"><option value="">All sections</option>' + SECTIONS.map(s => '<option' + (f.section === s ? ' selected' : '') + ' value="' + esc(s) + '">' + esc(s) + '</option>').join('') + '</select>' +
-    '<select id="fType" aria-label="Type"><option value="">All types</option><option value="Income"' + (f.type === 'Income' ? ' selected' : '') + '>Income only</option><option value="Expense"' + (f.type === 'Expense' ? ' selected' : '') + '>Expenses only</option></select>' +
-    '<input id="fQ" type="search" placeholder="Search description, category, account" value="' + esc(f.q) + '" aria-label="Search"></div><div id="txlist">' + txListHTML() + '</div>';
+    '<input id="fQ" type="search" placeholder="Search description, category, account" value="' + esc(f.q) + '" aria-label="Search"></div>' + periodCardHTML(ui.txp, 'tx') + '<div id="txlist">' + txListHTML() + '</div>';
+}
+/* ---------- Summary: totals only, no transaction lists ---------- */
+function catTotals(type) {
+  const m = {}; db.tx.forEach(t => { if (t.type !== type || !inPeriod(t.date)) return; const c = t.category || '(no category)'; m[c] = (m[c] || 0) + txNZD(t); });
+  return Object.keys(m).map(k => ({ name: k, v: r2(m[k]) })).sort((a, b) => b.v - a.v || a.name.localeCompare(b.name));
+}
+function catRowsHTML(rows, total, cls) {
+  if (!rows.length) return '<div class="empty small">Nothing recorded in this period.</div>';
+  return rows.map(r => { const pc = total > 0 ? Math.min(100, Math.max(2, Math.round(r.v / total * 100))) : 0; return '<div class="crow" data-cat="' + esc(r.name) + '"><div class="ct"><span class="cn">' + esc(r.name) + '</span><b class="num ' + cls + '">' + money(r.v) + '</b></div><div class="bar" aria-hidden="true"><i class="' + cls + '" style="width:' + pc + '%"></i></div></div>'; }).join('');
+}
+function summaryHTML() {
+  const st = sectionTotals(inPeriod).total, acc = accountStats(), ins = insTotals();
+  const ic = catTotals('Income'), ec = catTotals('Expense');
+  let h = periodCardHTML(ui.period);
+  h += '<div class="card"><h2>' + esc(periodLabel()) + '</h2>' +
+    '<div class="bigline"><span>Total income</span><b class="num pos" id="sumInc">' + ap() + money(st.inc) + '</b></div>' +
+    '<div class="bigline"><span>Total expenses</span><b class="num neg" id="sumExp">' + ap() + money(st.exp) + '</b></div>' +
+    '<div class="bigline"><span>Net (income &minus; expenses)</span><b class="num ' + tone(st.net) + '" id="sumNet">' + ap() + money(st.net) + '</b></div></div>';
+  h += '<div class="card"><h2>Total balance</h2><div class="bigline"><span>All accounts, in NZ$</span><b class="num ' + tone(acc.total) + '" id="sumBal">' + ap() + money(acc.total) + '</b></div><div class="small muted">Not limited to the period above.</div>' + fxNoteHTML('sumFx') + '</div>';
+  h += '<div class="card" id="sumIncCats"><h2>Income by category<span class="hv num">' + ap() + money(st.inc) + '</span></h2>' + catRowsHTML(ic, st.inc, 'pos') + '</div>';
+  h += '<div class="card" id="sumExpCats"><h2>Expenses by category<span class="hv num">' + ap() + money(st.exp) + '</span></h2>' + catRowsHTML(ec, st.exp, 'neg') + '</div>';
+  h += '<div class="card"><h2>Insurance</h2><div class="bigline"><span>Insurance paid (all insurance categories)</span><b class="num" id="sumIns">' + ap() + money(spentCat('Insurance')) + '</b></div>' +
+    '<div class="kv"><span>Policies cost per year</span><b class="num" id="sumInsY">' + money(ins.yearly) + '</b></div></div>';
+  return h;
 }
 function accountsHTML() {
   const a = accountStats();
@@ -644,17 +719,17 @@ function backupHTML() {
   return '<div class="card"><h2>Export</h2><button class="btn primary block" data-act="xlsx">Download Excel (.xlsx)</button><div class="small muted">Same sheets as your spreadsheet: Transactions, Accounts, Insurance, Subscriptions, Assets, Maintenance, Grasscut Log, plus a Dashboard snapshot.</div></div>' +
     '<div class="card"><h2>Backup &amp; restore</h2><button class="btn block" data-act="json">Download backup (.json)</button>' + (canShare ? '<button class="btn block" data-act="share">Share backup...</button>' : '') +
     '<button class="btn block" data-act="restore">Restore from backup file</button><input id="restoreFile" type="file" accept=".json,application/json" hidden>' +
-    '<div class="small muted">' + total + ' records stored. Last backup: ' + (db.lastBackup ? esc(fmtDate(db.lastBackup.slice(0, 10))) : 'never') + '. Restoring replaces everything on this phone, so use it to move to a new phone or copy your data to another phone.</div></div>' +
+    '<div class="small muted">' + total + ' records stored. Last backup: ' + (db.lastBackup ? esc(fmtDate(db.lastBackup.slice(0, 10))) : 'never') + '. Photos and PDFs attached to entries are included in the backup file, so it can be large. Restoring replaces everything on this phone, so use it to move to a new phone or copy your data to another phone.</div></div>' +
     '<div class="card"><h2>Danger zone</h2><button class="btn danger block" data-act="wipe">Erase all data on this phone</button></div>';
 }
 
-const SCREENS = { home: homeHTML, tx: txHTML, accounts: accountsHTML, more: moreHTML, insurance: insuranceHTML, subs: subsHTML, assets: assetsHTML, maint: maintHTML, gc: gcHTML, backup: backupHTML, settings: settingsHTML };
+const SCREENS = { home: homeHTML, tx: txHTML, summary: summaryHTML, accounts: accountsHTML, more: moreHTML, insurance: insuranceHTML, subs: subsHTML, assets: assetsHTML, maint: maintHTML, gc: gcHTML, backup: backupHTML, settings: settingsHTML };
 function render(keepScroll) {
   const sy = window.scrollY;
   const r = ui.route, sub = SUBROUTES.includes(r), tabOn = sub ? 'more' : r;
   const tab = (id, label) => '<a href="#/' + id + '" class="' + (tabOn === id ? 'on' : '') + '"' + (tabOn === id ? ' aria-current="page"' : '') + '>' + ICONS[id] + '<span>' + label + '</span></a>';
   $('#app').innerHTML = '<header class="hdr">' + (sub ? '<a class="back" href="#/more" aria-label="Back">&#8249;</a>' : '') + '<h1>' + esc(TITLES[r]) + '</h1>' + pillHTML() + '</header><main id="main">' + SCREENS[r]() + '</main>' +
-    '<nav class="tabbar" aria-label="Main">' + tab('home', 'Home') + tab('tx', 'Activity') + '<button class="add" data-act="add" aria-label="Add income or expense">+ Add</button>' + tab('accounts', 'Accounts') + tab('more', 'More') + '</nav>';
+    '<nav class="tabbar" aria-label="Main">' + tab('home', 'Home') + tab('tx', 'Activity') + '<button class="add" data-act="add" aria-label="Add income or expense">+ Add</button>' + tab('summary', 'Summary') + tab('accounts', 'Accounts') + tab('more', 'More') + '</nav>';
   updatePill();
   if (keepScroll !== false) window.scrollTo(0, sy);
 }
@@ -673,14 +748,16 @@ window.addEventListener('hashchange', route);
 const find = (list, id) => list.find(x => x.id === id);
 document.addEventListener('click', async e => {
   const a = e.target.closest('[data-act]');
-  if (!a) { const sec = e.target.closest('[data-sec]'); if (sec && ui.route === 'home') { ui.txf = { section: sec.dataset.sec === 'Other / no section' ? '' : sec.dataset.sec, type: '', q: '', limit: 100 }; location.hash = '#/tx'; } return; }
+  if (!a) { const sec = e.target.closest('[data-sec]'); if (sec && ui.route === 'home') { ui.txf = { section: sec.dataset.sec === 'Other / no section' ? '' : sec.dataset.sec, type: '', q: '', limit: 100 }; ui.txp = Object.assign({}, ui.period); location.hash = '#/tx'; } return; }
   if (a.closest('.sheet')) return;
   const id = a.dataset.id;
   switch (a.dataset.act) {
     case 'add': txForm(null); break;
-    case 'pmode': ui.period.mode = a.dataset.v; render(); break;
-    case 'pprev': shiftPeriod(-1); render(); break;
-    case 'pnext': shiftPeriod(1); render(); break;
+    case 'pmode': (a.dataset.scope === 'tx' ? ui.txp : ui.period).mode = a.dataset.v; ui.txf.limit = 100; render(); break;
+    case 'pprev': shiftPeriod(-1, a.dataset.scope === 'tx' ? ui.txp : ui.period); ui.txf.limit = 100; render(); break;
+    case 'pnext': shiftPeriod(1, a.dataset.scope === 'tx' ? ui.txp : ui.period); ui.txf.limit = 100; render(); break;
+    case 'ttab': ui.txf.type = a.dataset.v; ui.txf.limit = 100; $('#txlist').innerHTML = txListHTML(); break;
+    case 'theme': setTheme(a.dataset.v); break;
     case 'edittx': txForm(find(db.tx, id)); break;
     case 'moretx': ui.txf.limit += 100; $('#txlist').innerHTML = txListHTML(); break;
     case 'addacc': accountForm(null); break;
@@ -725,7 +802,6 @@ document.addEventListener('input', e => {
 document.addEventListener('change', e => {
   const t = e.target;
   if (t.id === 'fSec') { ui.txf.section = t.value; ui.txf.limit = 100; $('#txlist').innerHTML = txListHTML(); }
-  else if (t.id === 'fType') { ui.txf.type = t.value; ui.txf.limit = 100; $('#txlist').innerHTML = txListHTML(); }
   else if (t.id === 'fAsset') { ui.maintAsset = t.value; render(); }
   else if (t.id === 'restoreFile' && t.files && t.files[0]) restoreFile(t.files[0], t);
 });
@@ -736,12 +812,24 @@ function download(blob, name) {
   const url = URL.createObjectURL(blob), a = document.createElement('a'); a.href = url; a.download = name; document.body.appendChild(a); a.click();
   setTimeout(() => { a.remove(); URL.revokeObjectURL(url); }, 4000);
 }
-function backupObj() { return { app: 'pere-finance', version: 2, exported: new Date().toISOString(), note: 'Receipt photos are not inside this file; each transaction keeps its receipt id and Google Drive link.', data: Object.assign({}, db, { sync: undefined, tomb: undefined }) }; }
+async function backupObj() {
+  const files = {};
+  for (const t of db.tx) for (const id of attIds(t)) {
+    if (files[id]) continue;
+    const blob = await idbGet(id).catch(() => null);
+    if (blob) files[id] = { mime: blob.type || '', data: await blobToB64(blob) };
+  }
+  return { app: 'pere-finance', version: 3, exported: new Date().toISOString(), note: 'Photos and PDFs attached to entries are inside this file (files). Restoring puts them back on the phone.', data: Object.assign({}, db, { sync: undefined, tomb: undefined }), files };
+}
 function markBackup() { db.lastBackup = new Date().toISOString(); persist(); if (ui.route === 'backup') render(); }
-function downloadJSON() { download(new Blob([JSON.stringify(backupObj(), null, 1)], { type: 'application/json' }), 'BudTracker_Backup_' + stamp() + '.json'); markBackup(); toast('Backup downloaded'); }
+async function downloadJSON() {
+  let o; try { o = await backupObj(); } catch (e) { toast('Could not read the attached files for the backup'); return; }
+  download(new Blob([JSON.stringify(o, null, 1)], { type: 'application/json' }), 'BudTracker_Backup_' + stamp() + '.json'); markBackup();
+  const n = Object.keys(o.files).length; toast('Backup downloaded' + (n ? ' with ' + n + ' attached file' + (n === 1 ? '' : 's') : ''));
+}
 async function shareJSON() {
   try {
-    const f = new File([JSON.stringify(backupObj(), null, 1)], 'BudTracker_Backup_' + stamp() + '.json', { type: 'application/json' });
+    const f = new File([JSON.stringify(await backupObj(), null, 1)], 'BudTracker_Backup_' + stamp() + '.json', { type: 'application/json' });
     if (navigator.canShare({ files: [f] })) { await navigator.share({ files: [f], title: 'BudTracker backup' }); markBackup(); } else toast('Sharing files is not supported here - use Download');
   } catch (err) { if (err && err.name !== 'AbortError') toast('Could not share - use Download instead'); }
 }
@@ -751,9 +839,10 @@ function restoreFile(file, input) {
     let obj; try { obj = JSON.parse(rd.result); } catch (e) { toast('That file is not a valid backup'); input.value = ''; return; }
     const data = obj && obj.app === 'pere-finance' && obj.data ? obj.data : null;
     if (!data || !Array.isArray(data.tx)) { toast('That is not a BudTracker backup'); input.value = ''; return; }
-    const nd = normalize(data);
+    const nd = normalize(data), files = obj.files && typeof obj.files === 'object' ? obj.files : {}, fids = Object.keys(files).filter(k => files[k] && typeof files[k].data === 'string');
     const n = ['tx', 'accounts', 'insurance', 'subs', 'assets', 'maint', 'gc'].reduce((a, k) => a + nd[k].length, 0);
-    if (await confirmBox('Replace everything on this phone with this backup (' + n + ' records' + (obj.exported ? ', saved ' + obj.exported.slice(0, 10) : '') + ')?', 'Restore')) {
+    if (await confirmBox('Replace everything on this phone with this backup (' + n + ' records' + (fids.length ? ', ' + fids.length + ' attached file' + (fids.length === 1 ? '' : 's') : '') + (obj.exported ? ', saved ' + obj.exported.slice(0, 10) : '') + ')?', 'Restore')) {
+      try { for (const id of fids) await idbPut(id, b64ToBlob(files[id].data, files[id].mime)); } catch (e) { toast('Could not restore the attached files - nothing was changed'); input.value = ''; return; }
       const keepSync = db.sync, keepTomb = db.tomb; db = nd; db.sync = keepSync; db.tomb = keepTomb; db.sync.since = 0; markAllDirty(); save(); toast('Backup restored'); render();
     }
     input.value = '';
@@ -856,13 +945,19 @@ async function compressImage(file) {
   const url = URL.createObjectURL(file);
   try {
     const img = await new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = () => rej(new Error('Could not open that photo')); i.src = url; });
-    const sc = Math.min(1, 1600 / Math.max(img.naturalWidth, img.naturalHeight));
+    const sc = Math.min(1, 2000 / Math.max(img.naturalWidth, img.naturalHeight));
     const c = document.createElement('canvas'); c.width = Math.max(1, Math.round(img.naturalWidth * sc)); c.height = Math.max(1, Math.round(img.naturalHeight * sc));
     const g = c.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height); g.drawImage(img, 0, 0, c.width, c.height);
-    const blob = await new Promise(r => c.toBlob(r, 'image/jpeg', 0.7));
+    const blob = await new Promise(r => c.toBlob(r, 'image/jpeg', 0.82));
     if (!blob) throw new Error('Could not compress photo');
     return blob;
   } finally { URL.revokeObjectURL(url); }
+}
+/* Shrink big photos (max 2000px, good JPEG quality). If that fails (e.g. a format the browser cannot draw) or makes the file bigger, keep the original bytes. */
+async function prepareImage(src) {
+  let out; try { out = await compressImage(src); } catch (e) { return { blob: src, converted: false }; }
+  if (/jpe?g/i.test(src.type) && out.size >= src.size) return { blob: src, converted: false };
+  return { blob: out, converted: true };
 }
 function blobToB64(blob) { return new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(String(r.result).split(',')[1] || ''); r.onerror = () => rej(r.error); r.readAsDataURL(blob); }); }
 function b64ToBlob(b64, mime) { const bin = atob(b64), u = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i); return new Blob([u], { type: mime || 'image/jpeg' }); }
@@ -966,33 +1061,53 @@ function parseReceipt(text, todayStr) {
 }
 
 /* receipt bar inside the Add/Edit form */
+const PDF_ICON = '<svg viewBox="0 0 24 24"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/></svg>';
+const sizeText = n => (n >= 1048576 ? (n / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.round(n / 1024)) + ' KB');
 function receiptBarHTML() {
-  return '<div class="rcbar"><button type="button" class="btn rcbtn" id="rcScan">&#128247; Scan receipt</button><button type="button" class="btn rcbtn" id="rcPick">&#128444; From gallery</button>' +
-    '<input type="file" id="rcCam" accept="image/*" capture="environment" hidden><input type="file" id="rcGal" accept="image/*" hidden></div>' +
+  return '<div class="small muted" style="font-weight:700;margin:0 0 5px">Photos &amp; documents</div><div class="rcbar"><button type="button" class="btn rcbtn" id="rcScan">&#128247; Scan</button><button type="button" class="btn rcbtn" id="rcPick">&#128444; Photos</button><button type="button" class="btn rcbtn" id="rcDoc">&#128196; PDF / file</button>' +
+    '<input type="file" id="rcCam" accept="image/*" capture="environment" hidden><input type="file" id="rcGal" accept="image/*" multiple hidden><input type="file" id="rcFile" accept="application/pdf,.pdf,image/*" multiple hidden></div>' +
     '<div id="rcStatus" class="small muted" role="status"></div><div id="rcThumb"></div>';
 }
-function showThumb(el, rc, blob, note) {
-  if (rc.url) URL.revokeObjectURL(rc.url);
-  rc.url = blob ? URL.createObjectURL(blob) : '';
-  $('#rcThumb', el).innerHTML = blob ? '<div class="thumbrow"><button type="button" class="thumb" id="rcView" aria-label="View receipt"><img id="rcImg" alt="Receipt photo" src="' + rc.url + '"></button><div class="small muted">' + esc(note || 'Receipt photo. Tap to view.') + '<br><button type="button" class="linkbtn" id="rcRemove">Remove photo</button></div></div>' : '';
+function attListHTML(rc) {
+  if (!rc.items.length) return '<p class="small muted attempty">Nothing attached yet. Photos and PDFs are copied into the app, so they stay even if you delete the originals from your gallery.</p>';
+  let first = true;
+  return '<div class="atts" id="attList">' + rc.items.map(it => {
+    const img = isImg(it.mime), nm = esc(it.name || (img ? 'Photo' : 'Document')); let th, vid = '';
+    if (!it.blob) th = '<span class="small muted" style="padding:4px;text-align:center">Not on this phone</span>';
+    else if (img) { th = '<img ' + (first ? 'id="rcImg" ' : '') + 'alt="' + nm + '" src="' + it.url + '">'; if (first) vid = ' id="rcView"'; first = false; }
+    else th = '<span class="pdfic">' + PDF_ICON + 'PDF</span>';
+    return '<div class="att' + (it.blob ? '' : ' miss') + '"><button type="button" class="thumb"' + vid + ' data-attopen="' + esc(it.id) + '" aria-label="Open ' + nm + '">' + th + '</button><div class="attn">' + nm + (it.size ? '<br>' + sizeText(it.size) : '') + '</div>' +
+      '<button type="button" class="attx" data-attrm="' + esc(it.id) + '" aria-label="Remove ' + nm + '">&#10005;</button></div>';
+  }).join('') + '</div>';
 }
 async function mountReceipt(el, api, rc, t) {
+  const live = () => modal && modal.el === el;
   const status = msg => { const s = $('#rcStatus', el); if (s) s.textContent = msg || ''; };
+  const showAtts = () => { const h = $('#rcThumb', el); if (h) h.innerHTML = attListHTML(rc); };
+  const setBlob = (it, b) => { if (it.url) URL.revokeObjectURL(it.url); it.blob = b; it.mime = b.type || it.mime; it.size = b.size; it.url = URL.createObjectURL(b); };
+  showAtts();
   $('#rcScan', el).onclick = () => $('#rcCam', el).click();
   $('#rcPick', el).onclick = () => $('#rcGal', el).click();
+  $('#rcDoc', el).onclick = () => $('#rcFile', el).click();
   el.addEventListener('click', e => {
-    if (e.target.closest('#rcView')) openViewer(rc.url);
-    else if (e.target.closest('#rcRemove')) { rc.blob = null; rc.removed = true; showThumb(el, rc, null); status('Photo will be removed when you save.'); }
+    const rm = e.target.closest('[data-attrm]'), op = e.target.closest('[data-attopen]');
+    if (rm) {
+      const it = rc.items.find(x => x.id === rm.dataset.attrm); if (!it) return;
+      rc.items = rc.items.filter(x => x !== it); if (it.url) URL.revokeObjectURL(it.url); showAtts();
+      status('"' + (it.name || 'File') + '" will be removed when you save.');
+    } else if (op) {
+      const it = rc.items.find(x => x.id === op.dataset.attopen); if (!it) return;
+      if (!it.blob) { status('That file is not on this phone (it was added on another device).'); return; }
+      if (isImg(it.mime)) openViewer(it.url);
+      else if (!window.open(it.url, '_blank')) { const a = document.createElement('a'); a.href = it.url; a.download = it.name || 'document.pdf'; document.body.appendChild(a); a.click(); a.remove(); }
+    }
   });
-  const onFile = async ev => {
-    const f = ev.target.files && ev.target.files[0]; ev.target.value = ''; if (!f) return;
-    const run = ++rc.ocrRun;
+  const runOcr = async it => {
+    const run = ++rc.ocrRun; rc.ocrDone = true;
     try {
-      status('Preparing photo...');
-      rc.blob = await compressImage(f); rc.removed = false; showThumb(el, rc, rc.blob, 'New receipt photo. Tap to view.');
       status('Reading receipt... (first time can take a little while)');
       ocrProgress = m => { if (run === rc.ocrRun && m && m.status === 'recognizing text') status('Reading receipt... ' + Math.round((m.progress || 0) * 100) + '%'); };
-      const w = await getOcr(); const res = await w.recognize(rc.blob);
+      const w = await getOcr(); const res = await w.recognize(it.blob);
       if (run !== rc.ocrRun || !modal) return;
       const p = parseReceipt(res.data.text, today()); el.dataset.ocrText = res.data.text;
       const found = [];
@@ -1003,29 +1118,64 @@ async function mountReceipt(el, api, rc, t) {
       if (p.category) { api.set('category', p.category); found.push('category ' + p.category); }
       status(found.length ? 'Found ' + found.join(', ') + '. Please check before saving.' : 'Could not read the receipt clearly. The photo is attached; please type the details.');
     } catch (err) {
-      if (run === rc.ocrRun) status((rc.blob ? 'Photo attached, but reading it failed' : 'Could not use that photo') + ' (' + (err && err.message || err) + ').');
+      if (run === rc.ocrRun) status('Photo attached, but reading it failed (' + (err && err.message || err) + ').');
     }
   };
-  $('#rcCam', el).addEventListener('change', onFile); $('#rcGal', el).addEventListener('change', onFile);
-  if (t && t.receiptId) {
-    let blob = await idbGet(t.receiptId).catch(() => null);
-    if (!blob && t.receiptFileId && syncOn()) {
-      status('Downloading receipt photo...');
-      blob = await fetchReceipt(t).catch(() => null);
+  const addFiles = async files => {
+    let added = 0, ocrItem = null, warn = '';
+    try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); } catch (e) { /* ignore */ }
+    for (const f of files) {
+      const nm = f.name || '';
+      try {
+        const pdf = isPdf(f.type, nm), image = isImg(f.type) || (!f.type && /\.(jpe?g|png|gif|webp|heic|heif|bmp)$/i.test(nm));
+        if (!pdf && !image) { warn += ' "' + nm + '" is not a photo or PDF, so it was skipped.'; continue; }
+        status('Saving ' + (nm || 'file') + '...');
+        const buf = await f.arrayBuffer(); // copy the bytes now, so deleting the original later changes nothing
+        let blob, name = nm || (pdf ? 'Document.pdf' : 'Photo.jpg');
+        if (pdf) blob = new Blob([buf], { type: 'application/pdf' });
+        else {
+          const pr = await prepareImage(new Blob([buf], { type: f.type || 'image/jpeg' })); blob = pr.blob;
+          if (pr.converted && !/\.jpe?g$/i.test(name)) name = name.replace(/\.[^.]+$/, '') + '.jpg';
+        }
+        if (!live()) return;
+        const it = { id: uid(), name, mime: pdf ? 'application/pdf' : (blob.type || 'image/jpeg'), size: blob.size, blob, url: URL.createObjectURL(blob), isNew: true, added: nowISO() };
+        rc.items.push(it); added++; showAtts();
+        if (pdf && blob.size > MAX_PDF_WARN) warn += ' "' + name + '" is ' + sizeText(blob.size) + ' - attached, but big PDFs use a lot of phone storage.';
+        if (!pdf && !ocrItem) ocrItem = it;
+      } catch (err) { warn += ' Could not add "' + (nm || 'file') + '" (' + (err && err.message || err) + ').'; }
     }
-    if (!modal || rc.blob || rc.removed) return;
-    if (blob) { showThumb(el, rc, blob); status(''); }
-    else status(t.receiptUrl ? 'Receipt photo is in Google Drive (open sync to download it).' : 'Receipt photo not on this phone yet.');
-  } else if (t && t.receiptFileId && syncOn()) {
-    status('Downloading receipt photo...');
-    const blob = await fetchReceipt(t).catch(() => null);
-    if (modal && blob && !rc.blob && !rc.removed) { showThumb(el, rc, blob); status(''); }
+    if (!live()) return;
+    const amt = $('#f_amount', el);
+    if (ocrItem && !rc.ocrDone && amt && !amt.value.trim()) { if (warn) status(warn.trim()); await runOcr(ocrItem); return; }
+    status((added ? 'Added ' + added + ' file' + (added === 1 ? '' : 's') + '. Tap Save to keep ' + (added === 1 ? 'it' : 'them') + ' with this entry.' : '') + warn);
+  };
+  ['rcCam', 'rcGal', 'rcFile'].forEach(id => $('#' + id, el).addEventListener('change', ev => { const fs = Array.from(ev.target.files || []); ev.target.value = ''; if (fs.length) addFiles(fs); }));
+  if (t) {
+    for (const it of rc.items.slice()) {
+      if (it.blob) continue;
+      const b = await idbGet(it.id).catch(() => null);
+      if (!live()) return; if (b && rc.items.includes(it)) setBlob(it, b);
+    }
+    const prim = t.receiptId && rc.items.find(i => i.id === t.receiptId);
+    if (t.receiptFileId && syncOn() && ((prim && !prim.blob) || !t.receiptId)) {
+      status('Downloading receipt photo...');
+      const b = await fetchReceipt(t).catch(() => null);
+      if (!live()) return;
+      if (b) {
+        let it = rc.items.find(i => i.id === t.receiptId);
+        if (it) setBlob(it, b); else { const a = attsOf(t).find(x => x.id === t.receiptId) || { id: t.receiptId, name: 'Receipt photo' }; it = { id: a.id, name: a.name || 'Receipt photo', mime: b.type || 'image/jpeg', size: b.size, blob: null, url: '', isNew: false, added: a.added || '' }; setBlob(it, b); rc.items.unshift(it); }
+      }
+    }
+    if (!live()) return;
+    showAtts();
+    const miss = rc.items.some(i => !i.blob);
+    status(miss ? (t.receiptUrl ? 'Some files are not on this phone (a receipt photo is in Google Drive - open sync to download it).' : 'Some files are not on this phone: photos and PDFs only sync to other phones for the first photo of an entry.') : '');
   }
 }
 let viewerEl = null;
 function openViewer(url) {
   if (!url) return; closeViewer();
-  viewerEl = document.createElement('div'); viewerEl.className = 'viewer'; viewerEl.innerHTML = '<img alt="Receipt photo, full size" src="' + url + '"><button class="back viewer-x" aria-label="Close">&#10005;</button>';
+  viewerEl = document.createElement('div'); viewerEl.className = 'viewer'; viewerEl.innerHTML = '<img alt="Photo, full size" src="' + url + '"><button class="back viewer-x" aria-label="Close">&#10005;</button>';
   viewerEl.addEventListener('click', closeViewer); document.body.appendChild(viewerEl);
 }
 function closeViewer() { if (viewerEl) { viewerEl.remove(); viewerEl = null; } }
@@ -1052,8 +1202,10 @@ async function api(body, timeoutMs) {
 async function fetchReceipt(t) {
   const j = await api({ action: 'getReceipt', fileId: t.receiptFileId }, 60000);
   const blob = b64ToBlob(j.data, j.mime);
-  if (!t.receiptId) { t.receiptId = uid(); persist(); }
-  await idbPut(t.receiptId, blob); return blob;
+  if (!t.receiptId) t.receiptId = uid();
+  await idbPut(t.receiptId, blob);
+  migrateTx(t); const at = attsOf(t).find(a => a.id === t.receiptId); if (at) { at.mime = blob.type || at.mime; at.size = blob.size; }
+  persist(); return blob;
 }
 function applyRemote(coll, r) {
   if (!r || typeof r.id !== 'string' || typeof r.updatedAt !== 'string') return false;
@@ -1062,14 +1214,18 @@ function applyRemote(coll, r) {
   if (localAt && localAt >= r.updatedAt) return false;
   if (db.sync.dirty[coll]) delete db.sync.dirty[coll][r.id];
   if (r.deleted) {
-    if (live) { db[coll] = db[coll].filter(x => x !== live); if (live.receiptId) idbDel(live.receiptId).catch(() => {}); }
+    if (live) { db[coll] = db[coll].filter(x => x !== live); attIds(live).forEach(id => idbDel(id).catch(() => {})); }
     (db.tomb[coll] = db.tomb[coll] || {})[r.id] = { updatedAt: r.updatedAt, receiptFileId: r.receiptFileId || '' };
   } else {
     const rec = Object.assign({}, r); delete rec.deleted;
     if (live) {
-      if (coll === 'tx' && live.receiptId && rec.receiptFileId && rec.receiptFileId === live.receiptFileId) rec.receiptId = live.receiptId; // keep local photo link
+      if (coll === 'tx' && live.receiptId && rec.receiptFileId && rec.receiptFileId === live.receiptFileId) { // keep local photo link
+        const rid = rec.receiptId; rec.receiptId = live.receiptId;
+        if (rid && rid !== rec.receiptId && Array.isArray(rec.attachments)) rec.attachments = rec.attachments.map(x => (x && x.id === rid ? Object.assign({}, x, { id: rec.receiptId }) : x));
+      }
       Object.keys(live).forEach(k => { delete live[k]; }); Object.assign(live, rec);
     } else db[coll].push(rec);
+    if (coll === 'tx') migrateTx(live || rec);
     if (db.tomb[coll]) delete db.tomb[coll][r.id];
   }
   return true;
@@ -1159,7 +1315,7 @@ function ratesCardHTML() {
 function settingsHTML() {
   const s = db.sync, on = syncOn(), i = pillInfo();
   const nRc = db.tx.filter(t => t.receiptId || t.receiptFileId).length;
-  return '<div class="card"><h2>Sync between phones</h2>' +
+  return themeCardHTML() + '<div class="card"><h2>Sync between phones</h2>' +
     (on ? '<div class="kv"><span>Status</span><b class="st ' + (i ? i.c : '') + '" id="syncState">' + esc(i ? i.t : '') + '</b></div><div class="kv"><span>Last synced</span><b id="syncLast">' + esc(ago(s.lastOk)) + '</b></div><div class="kv"><span>Changes waiting</span><b id="syncPending">' + pendingCount() + '</b></div>' +
       (s.lastErr ? '<div class="err" id="syncErr" style="margin-top:8px">Last problem: ' + esc(s.lastErr) + '</div>' : '') +
       '<button class="btn primary block" data-act="ssync" style="margin-top:10px">Sync now</button>'
@@ -1169,7 +1325,7 @@ function settingsHTML() {
     '<div id="sMsg"></div><button class="btn ' + (on ? '' : 'primary ') + 'block" data-act="sconnect">' + (on ? 'Save and reconnect' : 'Connect and sync') + '</button>' +
     (on ? '<button class="btn danger block" data-act="sdisc">Stop syncing on this phone</button>' : '') + '</div>' +
     ratesCardHTML() +
-    '<div class="card"><h2>Receipts</h2><div class="kv"><span>Transactions with a receipt photo</span><b>' + nRc + '</b></div><div class="small muted">Photos are kept on this phone and, when sync is on, uploaded to the "Pere Finance Receipts" folder in Google Drive.</div></div>';
+    '<div class="card"><h2>Photos &amp; documents</h2><div class="kv"><span>Files attached to entries</span><b id="attCount">' + db.tx.reduce((a, t) => a + attsOf(t).length, 0) + '</b></div><div class="kv"><span>Entries with a receipt photo</span><b>' + nRc + '</b></div><div class="small muted">Photos and PDFs are copied into the app, so deleting the original from your gallery does not remove them. They are included in Backup. When sync is on, the first photo of each entry is also uploaded to the "Pere Finance Receipts" folder in Google Drive; PDFs and extra photos stay on the phone where you added them.</div></div>';
 }
 function b64urlDecode(s) {
   s = String(s || '').replace(/-/g, '+').replace(/_/g, '/');
